@@ -27,3 +27,10 @@ Das Feld **MeinPlan** ist für deine eigenen Notizen und deinen Code gedacht.
 ```
 python3 build.py
 ```
+
+## Stimme & Aufnahme (neu)
+
+- **⚙️ Stimme**: BYTE nimmt automatisch „Siri Stimme 1“, falls iPadOS sie für Apps freigibt; sonst die beste deutsche Premium-/Enhanced-Stimme. Wahl, Tempo und Tonhöhe werden gespeichert.
+- **🔊 Meine Antwort vorlesen**: liest deinen Text aus dem Antwortfeld vor (Vorder- und Rückseite).
+- **🎙️ Aufnahme**: direkt in der Karte aufnehmen und anhören; die letzte Aufnahme pro Karte bleibt auf dem Gerät gespeichert und erscheint auf der Rückseite.
+- **Umweg**, falls das Mikrofon blockiert ist: Sprachmemos-Datei über „📂 Aufnahme auswählen“ laden oder AnkiMobiles eingebautes „Stimme aufnehmen / abspielen“ nutzen.

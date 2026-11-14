@@ -100,6 +100,39 @@ textarea:focus{border-color:var(--a)}
 .vn .nach .h{color:#fff}
 .chk .checks{display:flex;flex-wrap:wrap;gap:6px}
 .chk .checks span{background:var(--pn2);border:1px solid var(--bd);padding:4px 9px;border-radius:999px;font-size:13px}
+.gear{background:var(--pn2);border:1px solid var(--bd);border-radius:10px;width:34px;height:34px;font-size:16px;padding:0;flex:none;cursor:pointer}
+.row2{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}.row2 .btn:first-child{flex:1}
+.reading{box-shadow:0 0 0 2px rgba(var(--ar),.6)!important}
+.voice{margin-top:10px;border-top:1px dashed var(--bd);padding-top:10px}
+.box.voice{border-top:1px solid var(--bd);margin-top:10px}
+.recbar{display:flex;gap:12px;align-items:center}
+.micBtn{width:58px;height:58px;flex:none;border-radius:50%;border:none;font-size:24px;background:radial-gradient(circle at 35% 30%,var(--a2),var(--a));box-shadow:0 4px 14px rgba(var(--ar),.5);display:flex;align-items:center;justify-content:center;padding:0;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.micBtn .sq{width:18px;height:18px;border-radius:4px;background:#fff;display:block}
+.live .micBtn{background:radial-gradient(circle at 35% 30%,#ff7a9c,#ff2e63);animation:ring 1.2s infinite}
+@keyframes ring{0%{box-shadow:0 0 0 0 rgba(255,46,99,.6)}100%{box-shadow:0 0 0 16px rgba(255,46,99,0)}}
+.recmid{flex:1;min-width:0}
+.recTime{font-variant-numeric:tabular-nums;font-weight:800;font-size:19px}
+.recWave{display:flex;gap:3px;height:14px;align-items:center;opacity:.35;margin:2px 0}
+.recWave i{display:block;width:4px;height:4px;border-radius:2px;background:var(--a2)}
+.live .recWave{opacity:1}.live .recWave i{animation:wv .9s ease-in-out infinite}
+.recWave i:nth-child(2n){animation-delay:.15s}.recWave i:nth-child(3n){animation-delay:.3s}
+.recStat{font-size:12.5px;color:var(--mu)}.live .recStat{color:#ff8aa8}
+.recFb{display:none;margin-top:8px;background:var(--pn2);border:1px solid var(--bd);border-radius:12px;padding:10px 12px;font-size:14px;line-height:1.7}
+.fileBtn{display:inline-block;margin:4px 0;position:relative;overflow:hidden}
+.fileBtn input{position:absolute;inset:0;opacity:0;cursor:pointer}
+.recPlay{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.recPlay:empty{display:none}
+.recPlay audio{flex:1;min-width:200px;height:40px}
+#byteOv{display:none;position:fixed;inset:0;z-index:99;background:rgba(8,10,25,.82);overflow:auto}
+#byteOv .sheet{max-width:440px;margin:40px auto;background:#1c1f3a;border:1px solid #343a66;border-radius:18px;padding:16px;color:#ecedf7;font-size:15px}
+.sh-h{display:flex;gap:10px;align-items:center;margin-bottom:8px}
+.sh-h img{width:56px}.sh-h span{color:#9aa0c4;font-size:13px}
+.sh-h .x{margin-left:auto;background:none;border:none;color:#fff;font-size:20px;cursor:pointer}
+#byteOv label{display:block;margin:12px 0 4px;font-weight:700}
+#byteOv label small{color:#9aa0c4;font-weight:500}
+#byteOv select{width:100%;padding:10px;border-radius:10px;background:#0f1124;color:#fff;border:1px solid #343a66;font-size:15px}
+#byteOv input[type=range]{width:100%;accent-color:#4d7dff}
+.sh-b{display:flex;gap:8px;margin-top:14px}.sh-b .btn{flex:1}
 .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#252a4d;color:#fff;border:1px solid #4a5290;padding:10px 16px;border-radius:12px;font-size:14px;z-index:120;transition:opacity .5s;max-width:90%;text-align:center}
 .toast.go{opacity:0}
 .box table{border-collapse:collapse;width:100%;font-size:14px;margin:6px 0}
@@ -376,40 +409,205 @@ var BYTE = window.BYTE = window.BYTE || {};
     }
   };
 
+  /* ---------- Stimme (Siri Stimme 1 bevorzugt) & Einstellungen ---------- */
+  B.cfg = (function () {
+    var d = { voice: '', rate: 1.0, pitch: 1.0 };
+    try { var x = JSON.parse(B.st('l', 'byteCfg') || 'null'); if (x) for (var k in x) d[k] = x[k]; } catch (e) {}
+    return d;
+  })();
+  B.saveCfg = function () { B.st('l', 'byteCfg', JSON.stringify(B.cfg)); };
+  B.voices = function () {
+    try { return speechSynthesis.getVoices() || []; } catch (e) { return []; }
+  };
+  B.rank = function (v) {
+    var n = (v.name || '') + ' ' + (v.voiceURI || ''), de = /^de/i.test(v.lang || '');
+    if (/siri/i.test(n) && /(^|\D)1(\D|$)/.test(n) && de) return 100;
+    if (/siri/i.test(n) && de) return 90;
+    if (/siri/i.test(n)) return 70;
+    if (de && /premium/i.test(n)) return 60;
+    if (de && /enhanced|erweitert/i.test(n)) return 50;
+    if (de && /Anna|Helena|Petra|Katja|Markus|Martin|Google/i.test(n)) return 40;
+    if (de) return 30;
+    return 0;
+  };
   B.voice = function () {
-    var v = speechSynthesis.getVoices(), best = null;
+    var v = B.voices(), best = null, score = -1;
     for (var i = 0; i < v.length; i++) {
-      if (/^de/i.test(v[i].lang) && (!best || /Anna|Petra|Helena|Google|Katja/i.test(v[i].name))) best = v[i];
+      if (B.cfg.voice && (v[i].voiceURI === B.cfg.voice || v[i].name === B.cfg.voice)) return v[i];
+      var r = B.rank(v[i]);
+      if (r > score) { score = r; best = v[i]; }
     }
-    return best;
+    return score > 0 ? best : null;
   };
-  B.mark = function (i) {
-    var ps = document.querySelectorAll('#byteText .part');
-    for (var k = 0; k < ps.length; k++) ps[k].classList.toggle('on', +ps[k].getAttribute('data-i') === i);
-  };
-  B.speak = function () {
+  /* Liest eine Liste von Textstücken vor; onPart(i) markiert das aktuelle Stück */
+  B.sayParts = function (parts, onPart, onDone) {
     if (!('speechSynthesis' in window)) { B.toast('Vorlesen geht auf diesem Gerät nicht.'); return; }
     B.stop();
-    var w = B.$('bw'), parts = B.parts || [], i = 0, run = B.talk;
-    w.classList.add('talking');
+    var i = 0, run = B.talk, w = B.$('bw');
+    if (w) w.classList.add('talking');
     var one = function () {
       if (run !== B.talk) return;
-      if (i >= parts.length) { w.classList.remove('talking'); B.mark(-1); return; }
+      if (i >= parts.length) { if (w) w.classList.remove('talking'); if (onPart) onPart(-1); if (onDone) onDone(); return; }
       var u = new SpeechSynthesisUtterance(parts[i]);
-      u.lang = 'de-DE'; var v = B.voice(); if (v) u.voice = v;
-      u.pitch = 1.5; u.rate = 1.04;
-      B.mark(i);
+      var v = B.voice();
+      u.lang = v ? v.lang : 'de-DE'; if (v) u.voice = v;
+      u.rate = +B.cfg.rate || 1; u.pitch = +B.cfg.pitch || 1;
+      if (onPart) onPart(i);
       u.onend = function () { i++; one(); };
       u.onerror = function () { i++; one(); };
       speechSynthesis.speak(u);
     };
     one();
   };
+  B.mark = function (i) {
+    var ps = document.querySelectorAll('#byteText .part');
+    for (var k = 0; k < ps.length; k++) ps[k].classList.toggle('on', +ps[k].getAttribute('data-i') === i);
+  };
+  B.speak = function () { B.sayParts(B.parts || [], B.mark); };
+  B.speakMine = function () {
+    var a = B.$('ans'), txt = a ? a.value : (B.st('s', B.key()) || '');
+    if (!txt.trim()) { B.toast('Noch keine Antwort zum Vorlesen.'); return; }
+    var box = a ? a : B.$('myAns');
+    B.sayParts(B.chunks(txt), function (i) { if (box) box.classList.toggle('reading', i >= 0); });
+  };
   B.stop = function () {
     B.talk = (B.talk || 0) + 1;
     try { speechSynthesis.cancel(); } catch (e) {}
     var w = B.$('bw'); if (w) w.classList.remove('talking');
     B.mark(-1);
+    var r = document.querySelectorAll('.reading');
+    for (var k = 0; k < r.length; k++) r[k].classList.remove('reading');
+  };
+  B.settings = function () {
+    var ov = B.$('byteOv'); if (!ov) return;
+    var v = B.voices().slice().sort(function (a, b) { return B.rank(b) - B.rank(a); });
+    var cur = B.voice(), sel = B.$('cfgVoice');
+    sel.innerHTML = '';
+    if (!v.length) { var o0 = document.createElement('option'); o0.textContent = 'Keine Stimmen gefunden (Standardstimme)'; sel.appendChild(o0); }
+    v.forEach(function (x) {
+      var o = document.createElement('option');
+      o.value = x.voiceURI || x.name;
+      o.textContent = (/siri/i.test(x.name) ? '⭐ ' : '') + x.name + ' · ' + x.lang;
+      if (cur && (x.voiceURI === cur.voiceURI)) o.selected = true;
+      sel.appendChild(o);
+    });
+    var hasSiri = v.some(function (x) { return /siri/i.test(x.name + ' ' + (x.voiceURI || '')); });
+    B.$('cfgSiri').style.display = hasSiri ? 'none' : 'block';
+    B.$('cfgRate').value = B.cfg.rate; B.$('cfgPitch').value = B.cfg.pitch;
+    ov.style.display = 'block';
+  };
+  B.cfgRead = function () {
+    var s = B.$('cfgVoice');
+    if (s && s.value) B.cfg.voice = s.value;
+    B.cfg.rate = parseFloat(B.$('cfgRate').value) || 1;
+    B.cfg.pitch = parseFloat(B.$('cfgPitch').value) || 1;
+    B.saveCfg();
+  };
+  B.cfgTest = function () { B.cfgRead(); B.sayParts(['Piep. Hallo! So klinge ich jetzt.']); };
+  B.cfgClose = function () { B.cfgRead(); B.$('byteOv').style.display = 'none'; B.toast('🔊 Stimme gespeichert'); };
+  B.cfgReset = function () { B.cfg = { voice: '', rate: 1.0, pitch: 1.0 }; B.saveCfg(); B.settings(); };
+  try { speechSynthesis.onvoiceschanged = function () { var ov = B.$('byteOv'); if (ov && ov.style.display === 'block') B.settings(); }; } catch (e) {}
+
+  /* ---------- Sprach-Aufnahme: Mikrofon in der Karte, sonst Umweg über Datei ---------- */
+  B.rec = B.rec || {};
+  B.canRec = function () {
+    return !!(window.MediaRecorder && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+  };
+  B.fmtT = function (s) { s = Math.floor(s); return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2); };
+  B.recUI = function (live) {
+    var box = B.$('recBox'); if (!box) return;
+    box.classList.toggle('live', !!live);
+    var btn = B.$('recBtn'); if (btn) btn.innerHTML = live ? '<span class="sq"></span>' : '🎙️';
+    var st = B.$('recStat');
+    if (st) st.textContent = live ? 'Aufnahme läuft … tippe ⏹ zum Beenden' : (B.audioUrl ? 'Aufnahme gespeichert. Hör sie dir an:' : 'Tippe 🎙️ und sprich deine Antwort');
+    clearInterval(B.rec.timer);
+    if (live) {
+      var t = B.$('recTime');
+      B.rec.timer = setInterval(function () {
+        var sec = (Date.now() - B.rec.t0) / 1000;
+        if (t) t.textContent = B.fmtT(sec);
+        if (sec > 300) B.recStop();   // höchstens 5 Minuten
+      }, 250);
+    }
+  };
+  B.recToggle = function () {
+    if (B.rec.mr && B.rec.mr.state === 'recording') { B.recStop(); return; }
+    if (!B.canRec()) { B.recFallback('kein Mikrofon-Zugriff in dieser App'); return; }
+    B.stop();
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+      var type = '';
+      ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg'].forEach(function (t) {
+        try { if (!type && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) type = t; } catch (e) {}
+      });
+      var mr = type ? new MediaRecorder(stream, { mimeType: type }) : new MediaRecorder(stream);
+      B.rec = { mr: mr, chunks: [], t0: Date.now(), stream: stream };
+      mr.ondataavailable = function (e) { if (e.data && e.data.size) B.rec.chunks.push(e.data); };
+      mr.onstop = function () {
+        try { stream.getTracks().forEach(function (t) { t.stop(); }); } catch (e) {}
+        var blob = new Blob(B.rec.chunks, { type: mr.mimeType || type || 'audio/mp4' });
+        B.audioSave(blob);
+      };
+      mr.start(250);
+      B.recUI(true);
+    }).catch(function (err) {
+      B.recFallback(err && err.name === 'NotAllowedError' ? 'Mikrofon wurde nicht erlaubt' : 'Mikrofon hier nicht verfügbar');
+    });
+  };
+  B.recStop = function () { try { if (B.rec.mr && B.rec.mr.state !== 'inactive') B.rec.mr.stop(); } catch (e) {} B.recUI(false); };
+  B.recFallback = function (why) {
+    var fb = B.$('recFb'); if (fb) fb.style.display = 'block';
+    var w = B.$('recWhy'); if (w) w.textContent = why || '';
+    var bar = B.$('recBar'); if (bar) bar.style.display = 'none';
+  };
+  B.recFile = function (input) {
+    var f = input.files && input.files[0]; if (!f) return;
+    B.audioSave(f);
+  };
+  /* Speichern: im Gerät (IndexedDB), pro Karte die letzte Aufnahme */
+  B.idb = function (cb) {
+    try {
+      var r = indexedDB.open('byteAudio', 1);
+      r.onupgradeneeded = function () { r.result.createObjectStore('rec'); };
+      r.onsuccess = function () { cb(r.result); };
+      r.onerror = function () { cb(null); };
+    } catch (e) { cb(null); }
+  };
+  B.audioSave = function (blob) {
+    B.showAudio(blob);
+    var fr = new FileReader();
+    fr.onload = function () {
+      B.idb(function (db) {
+        if (!db) return;
+        try { db.transaction('rec', 'readwrite').objectStore('rec').put({ buf: fr.result, type: blob.type || 'audio/mp4', d: Date.now() }, B.key()); } catch (e) {}
+      });
+    };
+    fr.readAsArrayBuffer(blob);
+  };
+  B.audioLoad = function (cb) {
+    B.idb(function (db) {
+      if (!db) { cb(null); return; }
+      try {
+        var q = db.transaction('rec').objectStore('rec').get(B.key());
+        q.onsuccess = function () { var x = q.result; cb(x ? new Blob([x.buf], { type: x.type }) : null); };
+        q.onerror = function () { cb(null); };
+      } catch (e) { cb(null); }
+    });
+  };
+  B.audioDel = function () {
+    B.idb(function (db) { if (db) try { db.transaction('rec', 'readwrite').objectStore('rec').delete(B.key()); } catch (e) {} });
+    B.audioUrl = null;
+    var pl = B.$('recPlay'); if (pl) pl.innerHTML = '';
+    var t = B.$('recTime'); if (t) t.textContent = '0:00';
+    B.recUI(false);
+    B.toast('🗑️ Aufnahme gelöscht');
+  };
+  B.showAudio = function (blob) {
+    var pl = B.$('recPlay'); if (!pl || !blob) return;
+    try { if (B.audioUrl) URL.revokeObjectURL(B.audioUrl); } catch (e) {}
+    B.audioUrl = URL.createObjectURL(blob);
+    pl.innerHTML = '<audio controls preload="auto" playsinline></audio><button class="btn" onclick="BYTE.audioDel()">🗑️ Löschen</button>';
+    pl.querySelector('audio').src = B.audioUrl;
+    B.recUI(false);
   };
 
   B.steps = function () {
@@ -433,6 +631,7 @@ var BYTE = window.BYTE = window.BYTE || {};
 
   B.front = function () {
     B.stop(); B.head(); B.render(); B.steps();
+    B.audioUrl = null; B.audioLoad(function (b) { if (b) B.showAudio(b); });
     var a = B.$('ans');
     if (a) {
       a.value = B.st('s', B.key()) || '';
@@ -454,6 +653,11 @@ var BYTE = window.BYTE = window.BYTE || {};
     }
     if (mine.trim()) B.saveTresor(mine);
     B.showTresor();
+    B.audioUrl = null;
+    B.audioLoad(function (b) {
+      var none = B.$('recNone');
+      if (b) { B.showAudio(b); if (none) none.style.display = 'none'; }
+    });
     var first = document.querySelector('.tabs button');
     if (first) B.tab(first.getAttribute('data-t'));
   };
@@ -511,6 +715,7 @@ HEAD = """<div id="bw" class="bw lay-{{Layout}} acc-{{Bereich}}" data-lay="{{Lay
  <div class="chatTop"><img src="_byte.png" alt=""><div><b>BYTE</b><span>● online · dein Code-Coach</span></div></div>
  <div class="chips"><span class="chip hi">{{Bereich}}</span><span class="chip">{{Thema}}</span><span class="chip art">{{Art}}</span></div>
  <div class="lv" id="lv"></div>
+ <button class="gear" onclick="BYTE.settings()" aria-label="Stimme einstellen">⚙️</button>
 </div>
 <div class="onair">● ON AIR</div>
 <h1 class="ttl">{{Titel}}</h1>
@@ -518,7 +723,15 @@ HEAD = """<div id="bw" class="bw lay-{{Layout}} acc-{{Bereich}}" data-lay="{{Lay
  <div class="avatar" onclick="BYTE.speak()"><div class="spot"></div><img id="byteImg" src="_byte.png" alt="BYTE"><div class="eq"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="tape"></div></div>
  <div class="speech"><div class="who">🤖 BYTE</div><div id="byteText">%SPEECH%</div></div>
 </div>
-<div class="ctrl"><button class="btn say" onclick="BYTE.speak()">🔊 Vorlesen</button><button class="btn" onclick="BYTE.stop()">⏹ Stopp</button></div>
+<div class="ctrl"><button class="btn say" onclick="BYTE.speak()">🔊 BYTE vorlesen</button><button class="btn" onclick="BYTE.stop()">⏹ Stopp</button><button class="btn" onclick="BYTE.settings()">⚙️ Stimme</button></div>
+<div id="byteOv" onclick="if(event.target===this)BYTE.cfgClose()"><div class="sheet">
+ <div class="sh-h"><img src="_byte_wink.png" alt=""><div><b>BYTEs Stimme</b><br><span>gilt für BYTE und für deine Antwort</span></div><button class="x" onclick="BYTE.cfgClose()">✕</button></div>
+ <label>Stimme <small>⭐ = Siri-Stimme</small></label><select id="cfgVoice" onchange="BYTE.cfgRead()"></select>
+ <p class="small" id="cfgSiri">Siri-Stimmen gibt Apple oft nicht für andere Apps frei. Beste Alternative: iPad-Einstellungen → Bedienungshilfen → Gesprochene Inhalte → Stimmen → Deutsch → <b>Anna (Premium)</b> oder eine andere Premium-Stimme laden, dann hier auswählen.</p>
+ <label>Tempo <small>langsam ↔ schnell</small></label><input type="range" id="cfgRate" min="0.6" max="1.5" step="0.05" onchange="BYTE.cfgRead()">
+ <label>Tonhöhe <small>tief ↔ hoch (Roboter)</small></label><input type="range" id="cfgPitch" min="0.6" max="1.8" step="0.05" onchange="BYTE.cfgRead()">
+ <div class="sh-b"><button class="btn" onclick="BYTE.cfgReset()">↺ Standard</button><button class="btn say" onclick="BYTE.cfgTest()">🔊 Probe</button><button class="btn ok" onclick="BYTE.cfgClose()">✓ Fertig</button></div>
+</div></div>
 """
 
 QFMT = HEAD.replace("%SPEECH%", "{{ByteSpricht}}") + """
@@ -527,14 +740,26 @@ QFMT = HEAD.replace("%SPEECH%", "{{ByteSpricht}}") + """
 <div class="box task"><div class="h">🎯 Deine Aufgabe</div>{{Aufgabe}}</div>
 {{#Schritte}}<div class="box steps"><div class="h">🛠️ Schritt für Schritt – tippe zum Abhaken <span class="wc" id="stc"></span></div><div id="stepsSrc">{{Schritte}}</div></div>{{/Schritte}}
 <div class="box rec"><div class="h">⌨️ Deine Antwort <span class="wc" id="wc"></span></div>
-<textarea id="ans" rows="5" placeholder="Tippe hier deine Antwort, deinen Code oder deine Idee …" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
-<p class="small">Danach umdrehen: BYTE zeigt dir die Lösung und speichert deine Antwort im Tresor.</p></div>
+<textarea id="ans" rows="5" placeholder="Tippe hier – oder nutze das 🎤 deiner Tastatur zum Diktieren …" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+<div class="row2"><button class="btn say" onclick="BYTE.speakMine()">🔊 Meine Antwort vorlesen</button><button class="btn" onclick="BYTE.stop()">⏹</button></div>
+<div class="voice" id="recBox"><div class="h">🎙️ Mit deiner Stimme antworten</div>
+ <div class="recbar" id="recBar"><button class="micBtn" id="recBtn" onclick="BYTE.recToggle()" aria-label="Aufnahme starten">🎙️</button>
+  <div class="recmid"><div class="recTime" id="recTime">0:00</div><div class="recWave"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="recStat" id="recStat">Tippe 🎙️ und sprich deine Antwort</div></div></div>
+ <div class="recFb" id="recFb"><b>Umweg nötig</b> <span class="small" id="recWhy"></span><br>
+  1) <b>Sprachmemos</b>-App: aufnehmen → Teilen → „In Dateien sichern“ → hier auswählen:<br>
+  <label class="btn fileBtn">📂 Aufnahme auswählen<input type="file" accept="audio/*" onchange="BYTE.recFile(this)"></label><br>
+  2) oder AnkiMobile: Menü beim Lernen → <b>Stimme aufnehmen</b> / <b>abspielen</b>.</div>
+ <div class="recPlay" id="recPlay"></div>
+</div>
+<p class="small">Danach umdrehen: BYTE zeigt dir die Lösung, deine Antwort landet im Tresor und deine Aufnahme kannst du dort nochmal hören.</p></div>
 """ + JS + "BYTE.front();\n</script></div>"
 
 AFMT = HEAD.replace("%SPEECH%", "Piep! Auflösung. {{text:Merkbild}}") + """
 <div class="tabs"><button data-t="lsg" onclick="BYTE.tab('lsg')">✅ Lösung</button>{{#Nachher}}<button data-t="vn" onclick="BYTE.tab('vn')">👀 Vorher / Nachher</button>{{/Nachher}}{{#Code}}<button data-t="code" onclick="BYTE.tab('code')">🧩 Code</button>{{/Code}}<button data-t="tr" onclick="BYTE.tab('tr')">🗄️ Tresor</button></div>
 <div class="pane" id="pane-lsg">
- <div class="box you"><div class="h">⌨️ Du hast geschrieben</div><div id="myAns" class="ansTxt"></div></div>
+ <div class="box you"><div class="h">⌨️ Du hast geschrieben</div><div id="myAns" class="ansTxt"></div>
+  <div class="row2"><button class="btn say" onclick="BYTE.speakMine()">🔊 Meine Antwort vorlesen</button><button class="btn" onclick="BYTE.stop()">⏹</button></div></div>
+ <div class="box voice"><div class="h">🎧 Deine Aufnahme</div><div class="recPlay" id="recPlay"></div><p class="small" id="recNone">Keine Aufnahme zu dieser Karte. Vorne 🎙️ antippen und sprechen.</p></div>
  <div class="box sol"><div class="h">✅ BYTEs Lösung</div>{{Loesung}}</div>
  <div class="box wz"><div class="h">🧠 Merkbild</div>{{Merkbild}}</div>
  {{#Notizen}}<div class="box"><div class="h">📝 Notizen</div>{{Notizen}}</div>{{/Notizen}}
