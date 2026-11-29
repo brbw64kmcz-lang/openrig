@@ -9,7 +9,7 @@
 // TEIL A – Daten und Rechenkerne
 // #####################################################################
 
-const APP_NAME = "InvestMind";
+const APP_NAME = "Corporate State";
 const APP_CLAIM = "Lernen · Simulieren · Investieren";
 
 // ---------------------------------------------------------------------
@@ -18,7 +18,7 @@ const APP_CLAIM = "Lernen · Simulieren · Investieren";
 const C = {
   blue: "#4d7dff", purple: "#8c5ef5", lavender: "#b8adff", sky: "#73bfff",
   gray: "#8c96b3", text: "#ffffff", text2: "#a8b3d4", text3: "#7a85a8",
-  green: "#5cdba8", red: "#ff7380", yellow: "#ffc759", card: "#161d42", card2: "#1f2654",
+  green: "#5cdba8", red: "#ff7380", yellow: "#ffc759", card: "#10131c", card2: "#171b27",
 };
 
 const CLASS_COLORS = {
@@ -776,6 +776,267 @@ function tournament(game, rounds) {
 }
 
 // ---------------------------------------------------------------------
+// Portfolio-Analyse: Kennzahlen aus der Kursreihe
+// ---------------------------------------------------------------------
+function mean(a) { return a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0; }
+function stdev(a) {
+  if (a.length < 2) return 0;
+  const m = mean(a);
+  return Math.sqrt(a.reduce((s, v) => s + (v - m) * (v - m), 0) / (a.length - 1));
+}
+function dailyReturns(values) {
+  const out = [];
+  for (let i = 1; i < values.length; i++) out.push(values[i - 1] > 0 ? values[i] / values[i - 1] - 1 : 0);
+  return out;
+}
+function pearson(a, b) {
+  const n = Math.min(a.length, b.length);
+  if (n < 3) return 0;
+  const ma = mean(a.slice(0, n)), mb = mean(b.slice(0, n));
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) { num += (a[i] - ma) * (b[i] - mb); da += (a[i] - ma) ** 2; db += (b[i] - mb) ** 2; }
+  return da > 0 && db > 0 ? num / Math.sqrt(da * db) : 0;
+}
+/** Abstand zum bisherigen Höchststand (0 = Hoch, −0,2 = 20 % darunter) */
+function drawdownSeries(values) {
+  let peak = -Infinity;
+  return values.map((v) => { peak = Math.max(peak, v); return peak > 0 ? v / peak - 1 : 0; });
+}
+function sma(values, n) {
+  const out = [];
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= n) sum -= values[i - n];
+    if (i >= n - 1) out.push(sum / n);
+  }
+  return out;
+}
+/** Rendite je Monat: die 365 Tageswerte werden in 12 gleich lange Stücke geteilt */
+function monthlyReturns(values, months = 12) {
+  const out = [];
+  const step = (values.length - 1) / months;
+  for (let m = 0; m < months; m++) {
+    const a = values[Math.round(m * step)], b = values[Math.round((m + 1) * step)];
+    out.push(a > 0 ? b / a - 1 : 0);
+  }
+  return out;
+}
+/** Risiko-Kennzahlen: Schwankung, Sharpe, Sortino, größter Rückgang, Value at Risk */
+function riskMetrics(values, rf = 0.02) {
+  const r = dailyReturns(values);
+  const vol = stdev(r) * Math.sqrt(365);
+  const ret = values[0] > 0 ? values[values.length - 1] / values[0] - 1 : 0;
+  const down = r.filter((x) => x < 0);
+  const downVol = Math.sqrt(down.reduce((s, x) => s + x * x, 0) / Math.max(r.length, 1)) * Math.sqrt(365);
+  const sorted = r.slice().sort((a, b) => a - b);
+  const var95d = -percentile(sorted, 0.05);
+  return {
+    ret, vol,
+    sharpe: vol > 0 ? (ret - rf) / vol : 0,
+    sortino: downVol > 0 ? (ret - rf) / downVol : 0,
+    mdd: Math.min(0, ...drawdownSeries(values)),
+    var95m: var95d * Math.sqrt(30),
+    best: Math.max(...r), worst: Math.min(...r),
+    upDays: r.filter((x) => x > 0).length / Math.max(r.length, 1),
+  };
+}
+/** Konzentration: Herfindahl-Index und "effektive Anzahl" Positionen */
+function concentration(weights) {
+  const hhi = weights.reduce((s, w) => s + w * w, 0);
+  return { hhi, effective: hhi > 0 ? 1 / hhi : 0 };
+}
+
+// Zielaufteilung nach Risikobereitschaft (Lernbeispiel)
+function defaultTargets(risk) {
+  if (risk <= 2) return { "Anleihen": 0.45, "Aktien & ETFs": 0.25, "Cash": 0.15, "Rohstoffe": 0.10, "Immobilien": 0.05 };
+  if (risk <= 5) return { "Aktien & ETFs": 0.50, "Anleihen": 0.15, "Immobilien": 0.15, "Rohstoffe": 0.08, "Alternative": 0.07, "Cash": 0.05 };
+  return { "Aktien & ETFs": 0.55, "Immobilien": 0.12, "Krypto": 0.10, "Alternative": 0.10, "Rohstoffe": 0.08, "Cash": 0.05 };
+}
+// Welches Asset kauft das Rebalancing, wenn in einer Klasse noch nichts liegt?
+const CLASS_DEFAULT_ASSET = {
+  "Aktien & ETFs": "world-etf", "Anleihen": "gov-bond", "Immobilien": "reit-res", "Rohstoffe": "gold",
+  "Alternative": "infra", "Krypto": "btc",
+};
+const ASSET_CLASSES = ["Aktien & ETFs", "Anleihen", "Immobilien", "Rohstoffe", "Alternative", "Krypto", "Cash"];
+
+// ---------------------------------------------------------------------
+// Nachrichten verstehen: Themen, Stimmung, betroffene Anlagen
+// ---------------------------------------------------------------------
+const NEWS_TOPICS = [
+  { key: "zinsen", label: "Zinsen & Notenbanken", re: /\b(EZB|Fed|Notenbank|Leitzins|Zinsen?|Zinssenkung|Zinserhöhung|Lagarde|Powell|interest rates?|rate cuts?|rate hikes?|central bank|Federal Reserve|ECB)\b/i,
+    classes: ["Anleihen", "Immobilien", "Cash"], meaning: "Zinsentscheidungen bewegen Anleihen, Immobilien und Tagesgeld. Sinkende Zinsen stützen meist Anleihen- und Immobilienkurse, steigende machen Tagesgeld attraktiver." },
+  { key: "inflation", label: "Inflation", re: /(Inflation|Verbraucherpreise|Teuerung|\bCPI\b|consumer prices)/i,
+    classes: ["Anleihen", "Rohstoffe", "Cash"], meaning: "Inflation frisst Kaufkraft: Bargeld verliert real an Wert, Sachwerte wie Aktien oder Rohstoffe schützen oft besser." },
+  { key: "dax", label: "DAX & deutsche Aktien", re: /\b(DAX|MDAX|SDAX|TecDAX|Xetra|Frankfurter Börse|deutsche Aktien|Siemens|SAP|Allianz|Mercedes|BMW|Volkswagen|BASF|Deutsche Bank|Rheinmetall)\b/i,
+    assets: ["world-etf"], meaning: "Deutsche Aktien sind nur ein kleiner Teil eines Welt-ETFs (rund 2 %). Einzelne DAX-Bewegungen wirken bei breiter Streuung abgeschwächt." },
+  { key: "usa", label: "US-Börsen", re: /(Wall Street|S&P ?500|Dow Jones|Nasdaq|US-Börsen|US-Aktien|US stocks|stocks|equities|stock market)/i,
+    assets: ["usa500", "world-etf"], meaning: "US-Aktien machen rund 70 % eines Welt-ETFs aus. Was an der Wall Street passiert, spürst du in fast jedem Aktien-ETF." },
+  { key: "tech", label: "Tech & KI", re: /\b(KI|künstliche[rn]? Intelligenz|AI|Nvidia|Apple|Microsoft|Alphabet|Google|Amazon|Meta|Tesla|Chips?|Halbleiter|semiconductors?|tech)\b/i,
+    assets: ["usa500", "world-etf"], meaning: "Große Tech-Konzerne haben ein hohes Gewicht in US- und Welt-ETFs. Ihre Kurse bewegen den Gesamtmarkt spürbar." },
+  { key: "krypto", label: "Krypto", re: /(Bitcoin|Krypto|Ethereum|\bcrypto|\bBTC\b|\bEther\b|Stablecoin)/i,
+    assets: ["btc", "eth"], meaning: "Kryptowährungen schwanken extrem. Schlagzeilen lösen oft schnelle Kaufwellen oder Panikverkäufe aus – hier hilft ein fester Plan." },
+  { key: "gold", label: "Gold & Edelmetalle", re: /(\bGold|Silber|Edelmetall|precious metals?)/i,
+    assets: ["gold"], meaning: "Gold gilt als Krisenschutz. Es steigt oft bei Unsicherheit, zahlt aber keine Zinsen oder Dividenden." },
+  { key: "oel", label: "Öl & Energie", re: /(Ölpreis|\bÖl\b|Brent|OPEC|\bWTI\b|\boil\b|crude|Gaspreis|Erdgas|natural gas)/i,
+    assets: ["oil"], meaning: "Der Ölpreis beeinflusst Inflation, Transportkosten und Unternehmensgewinne – und damit fast alle Märkte." },
+  { key: "energie", label: "Erneuerbare", re: /(Windkraft|Windpark|Solar|erneuerbar|Energiewende|Wasserstoff|renewable|clean energy|wind power)/i,
+    assets: ["clean", "infra"], meaning: "Nachrichten zur Energiewende betreffen Clean-Energy-Aktien und Infrastruktur wie Windparks direkt." },
+  { key: "immo", label: "Immobilien", re: /(Immobilie|Wohnungsmarkt|Wohnungsbau|Mieten|Bauzinsen|Hauspreise|Baugenehmigung|real estate|housing|Vonovia)/i,
+    classes: ["Immobilien"], meaning: "Immobilienpreise hängen stark von Zinsen und Nachfrage ab. Steigende Bauzinsen drücken meist die Bewertungen." },
+  { key: "konjunktur", label: "Konjunktur", re: /(Konjunktur|Rezession|\bBIP\b|Wirtschaftswachstum|ifo|Arbeitsmarkt|Arbeitslos|Einkaufsmanager|recession|\bGDP\b|jobs report|payrolls|economy)/i,
+    classes: ["Aktien & ETFs"], meaning: "Konjunkturdaten zeigen, wie gut die Wirtschaft läuft. Gute Daten stützen Aktien, schwache erhöhen die Chance auf Zinssenkungen." },
+  { key: "rohstoffe", label: "Rohstoffe", re: /(Weizen|Kupfer|Rohstoff|Agrar|wheat|copper|commodit)/i,
+    assets: ["wheat", "copper"], meaning: "Rohstoffpreise reagieren auf Wetter, Kriege und Nachfrage aus China – stark schwankend, aber kaum mit Aktien verbunden." },
+  { key: "anleihen", label: "Anleihen", re: /(Anleihe|Bundesanleihe|\bBunds?\b|Staatsanleihe|Rendite zehnjähriger|\bbonds?\b|Treasur|yields?)/i,
+    classes: ["Anleihen"], meaning: "Steigen die Renditen neuer Anleihen, fallen die Kurse bestehender Anleihen – und umgekehrt." },
+  { key: "handel", label: "Handel & Politik", re: /(Zoll|Zölle|Handelsstreit|Handelskrieg|Sanktion|Wahl|Regierung|tariffs?|trade war|sanctions?|election)/i,
+    classes: ["Aktien & ETFs", "Rohstoffe"], meaning: "Politik und Zölle verändern Lieferketten und Gewinne. Breit gestreute Depots federn einzelne Länder-Risiken ab." },
+];
+const NEWS_POS = /(steig|Rekord|Höchst|Gewinn|\bPlus\b|erhol|Rally|zieht an|legt zu|übertr|optimis|Aufschwung|Aufwind|stark|surge|rall(y|ies)|gains?|jumps?|record|beats?|soars?|rises?|climbs?|boost|higher|upgrade)/gi;
+const NEWS_NEG = /(fällt|fallen|sinkt|Verlust|Minus|Absturz|stürzt|Einbruch|bricht ein|Krise|Rezession|Angst|Sorge|schwach|Pleite|Insolvenz|Warnung|Crash|Ausverkauf|plunge|slump|falls?|drops?|loss|tumbles?|fears?|crisis|warns?|lower|downgrade|sell-?off|cuts? jobs)/gi;
+
+function newsSentiment(text) {
+  const pos = (String(text).match(NEWS_POS) || []).length;
+  const neg = (String(text).match(NEWS_NEG) || []).length;
+  return pos > neg ? "+" : neg > pos ? "-" : "=";
+}
+/** Ordnet eine Meldung Themen zu und prüft, welche Positionen im Depot betroffen sind. */
+function analyzeNews(item, state) {
+  const text = `${item.title} ${item.summary || ""}`;
+  const topics = NEWS_TOPICS.filter((t) => t.re.test(text));
+  const ids = new Set();
+  for (const t of topics) {
+    for (const id of t.assets || []) ids.add(id);
+    for (const cls of t.classes || []) {
+      for (const a of Object.values(state.assets)) if (a.cls === cls) ids.add(a.id);
+    }
+  }
+  const total = Math.max(state.total(), 1);
+  const affected = [...ids].filter((id) => id === "cash" ? state.data.cash > 0 : state.data.holdings[id])
+    .map((id) => ({ id, name: state.assets[id].name, share: (id === "cash" ? state.data.cash : state.holdingValue(id)) / total }))
+    .sort((a, b) => b.share - a.share);
+  const exposure = affected.reduce((s, x) => s + x.share, 0);
+  return { topics, sentiment: newsSentiment(text), affected, exposure,
+    meaning: topics.length ? topics[0].meaning : "Allgemeine Wirtschaftsmeldung. Frag dich: Ändert das etwas an meinem langfristigen Plan? Meist lautet die Antwort Nein." };
+}
+
+// ---------------------------------------------------------------------
+// Anlegerpsychologie: Fragebogen, Denkfallen, Anlegertyp
+// ---------------------------------------------------------------------
+const PSYCH_DIMS = {
+  risk: { name: "Risikotoleranz", text: "Wie viel Schwankung du aushältst, um Chancen zu nutzen." },
+  calm: { name: "Verlust-Gelassenheit", text: "Wie stark Verluste dich schmerzen (Verlustaversion)." },
+  emo: { name: "Emotionale Stabilität", text: "Wie ruhig du in Krisen und bei Kursstürzen bleibst." },
+  patience: { name: "Geduld", text: "Ob du später mehr bekommen willst statt sofort weniger." },
+  indep: { name: "Unabhängigkeit", text: "Ob du dich von Hype, Freunden und Social Media leiten lässt." },
+  calib: { name: "Realistische Selbsteinschätzung", text: "Ob du dein Können richtig einschätzt (Selbstüberschätzung)." },
+  disc: { name: "Disziplin", text: "Ob du nach Regeln entscheidest statt nach Gefühl oder alten Preisen." },
+  know: { name: "Finanzwissen", text: "Zinseszins, Inflation, Streuung – die drei Grundfragen und mehr." },
+};
+
+const BIASES = {
+  loss: { name: "Verlustaversion", text: "Verluste schmerzen etwa doppelt so stark, wie gleich große Gewinne freuen (Kahneman & Tversky).", cure: "Denke in Jahren, nicht in Tagen. Schau dir im Simulator an, wie oft ein breites Depot nach Rückgängen wieder gestiegen ist.", go: "simulator" },
+  panic: { name: "Panikverkauf", text: "In Crashs verkaufen viele genau am Tiefpunkt – und verpassen die Erholung.", cure: "Schreibe heute deinen Krisenplan (unten). Er entscheidet für dich, wenn die Gefühle laut sind.", go: "profile" },
+  myopic: { name: "Kurzsichtigkeit", text: "Wer täglich ins Depot schaut, sieht ständig kleine Verluste und handelt öfter falsch.", cure: "Prüfe dein Depot einmal im Monat. Schalte Kurs-Benachrichtigungen ab.", go: "portfolio" },
+  present: { name: "Gegenwartsfalle", text: "Heute wiegt schwerer als morgen – deshalb wird Sparen oft verschoben.", cure: "Richte einen Sparplan ein, der automatisch am Monatsanfang läuft.", go: "portfolio" },
+  fomo: { name: "Herdentrieb / FOMO", text: "Die Angst, etwas zu verpassen, lässt dich kaufen, wenn die Preise schon hoch sind.", cure: "24-Stunden-Regel: Zwischen Idee und Kauf liegt mindestens ein Tag und ein Blick in den Simulator.", go: "news" },
+  overconf: { name: "Selbstüberschätzung", text: "Die meisten halten sich für überdurchschnittlich – mathematisch unmöglich. Folge: zu viel Handel, zu wenig Streuung.", cure: "Vergleiche deine Ideen mit einem einfachen Welt-ETF als Maßstab (Benchmark).", go: "portfolio" },
+  dispo: { name: "Dispositionseffekt", text: "Gewinner werden zu früh verkauft, Verlierer zu lange gehalten, um den Verlust nicht ‚wahr‘ zu machen.", cure: "Frag bei jeder Position: Würde ich sie heute zu diesem Preis neu kaufen?", go: "portfolio" },
+  anchor: { name: "Ankereffekt", text: "Ein alter Preis (z. B. dein Kaufkurs) wird zum Maßstab, obwohl er über den Wert nichts sagt.", cure: "Bewerte Anlagen nach Aussichten und Kennzahlen, nicht nach dem Kaufkurs.", go: "learn" },
+  mental: { name: "Mentale Buchführung", text: "Geld wird je nach Herkunft verschieden behandelt (‚Bonus-Geld darf ich verzocken‘).", cure: "Jeder Euro ist gleich viel wert. Plane Sonderzahlungen genauso wie dein Gehalt.", go: "goals" },
+  home: { name: "Heimatmarkt-Neigung", text: "Man investiert überwiegend im eigenen Land, weil es vertraut wirkt – das erhöht das Klumpenrisiko.", cure: "Deutschland ist nur rund 2 % der Weltbörsen. Ein Welt-ETF streut automatisch.", go: "simulator" },
+};
+
+// [id, Dimension, Frage, Erklärung, [[Antwort, Punkte 0–1, Denkfalle oder null], …]]
+const PSYCH_QUESTIONS = [
+  ["q-risk1", "risk", "Eine Anlage kann in einem Jahr +40 % oder −25 % bringen. Wie viel deines Ersparten steckst du hinein?", "Misst deine Risikobereitschaft mit konkreten Zahlen statt mit Gefühl.",
+    [["Gar nichts", 0, null], ["Etwa 5 %", 0.35, null], ["Etwa 20 %", 0.7, null], ["Mehr als die Hälfte", 1, "overconf"]]],
+  ["q-risk2", "risk", "Du hast 1.000 € gewonnen. Was wählst du?", "Gleicher oder höherer Erwartungswert, aber mehr Risiko – zeigt, wie sehr du Sicherheit schätzt.",
+    [["Sicher 1.000 € behalten", 0, null], ["50 % Chance auf 2.200 €, sonst 0 €", 0.6, null], ["20 % Chance auf 6.000 €, sonst 0 €", 1, null]]],
+  ["q-risk3", "risk", "Wie beschreiben dich Freunde beim Thema Geld?", "Selbstbild – wird mit deinen Antworten auf die Rechen-Fragen verglichen.",
+    [["Sicherheitsmensch", 0, null], ["Eher vorsichtig", 0.33, null], ["Bereit für Risiko, wenn ich es verstehe", 0.67, null], ["Abenteurer", 1, null]]],
+  ["q-loss1", "calm", "Münzwurf: Bei Kopf verlierst du 100 €. Ab welchem Gewinn bei Zahl spielst du mit?", "Klassischer Test der Verlustaversion. Ab 110 € wäre die Wette schon fair und lohnend.",
+    [["Ab 110 €", 1, null], ["Ab 150 €", 0.75, null], ["Ab 200 €", 0.5, "loss"], ["Ab 300 €", 0.25, "loss"], ["Ich spiele gar nicht", 0, "loss"]]],
+  ["q-loss2", "calm", "Deine Aktie liegt 20 % im Minus. Was fühlst du am ehesten?", "Zeigt, ob Verluste dein Handeln steuern.",
+    [["Ärger – ich will das Geld zurückholen", 0.15, "dispo"], ["Unruhe – ich schaue ständig nach", 0.35, "myopic"], ["Ich prüfe, ob der Kaufgrund noch stimmt", 0.9, null], ["Gelassenheit – Schwankungen waren eingeplant", 1, null]]],
+  ["q-emo1", "emo", "Dein Depot fällt in drei Wochen um 25 %. Was tust du?", "Der wichtigste Moment für Anleger: Wer jetzt verkauft, macht Buchverluste endgültig.",
+    [["Alles verkaufen, bevor es schlimmer wird", 0, "panic"], ["Einen Teil verkaufen", 0.35, "panic"], ["Nichts – abwarten", 0.8, null], ["Nach Plan nachkaufen", 1, null]]],
+  ["q-emo2", "emo", "Wie oft würdest du in dein Depot schauen?", "Häufiges Schauen verstärkt den Verlustschmerz (kurzsichtige Verlustaversion).",
+    [["Mehrmals am Tag", 0.1, "myopic"], ["Täglich", 0.35, "myopic"], ["Wöchentlich", 0.75, null], ["Monatlich oder seltener", 1, null]]],
+  ["q-pat1", "patience", "Was nimmst du: 100 € heute oder 110 € in einem Monat?", "10 % in einem Monat wären über 200 % im Jahr – warten lohnt sich hier fast immer.",
+    [["100 € heute", 0.1, "present"], ["110 € in einem Monat", 1, null]]],
+  ["q-pat2", "patience", "Und jetzt: 100 € in 11 Monaten oder 110 € in 12 Monaten?", "Gleicher Abstand wie eben. Wer eben ‚heute‘ und jetzt ‚12 Monate‘ wählt, zeigt die Gegenwartsfalle.",
+    [["100 € in 11 Monaten", 0.4, null], ["110 € in 12 Monaten", 1, null]]],
+  ["q-ind1", "indep", "Alle reden über eine Aktie, die sich verdreifacht hat. Du …", "Herdentrieb: Wenn alle davon reden, ist der größte Teil des Anstiegs oft schon vorbei.",
+    [["… kaufe sofort, bevor sie weiter steigt", 0, "fomo"], ["… kaufe eine kleine Position", 0.4, "fomo"], ["… recherchiere und warte meist ab", 0.85, null], ["… ignoriere sie, sie passt nicht zu meinem Plan", 1, null]]],
+  ["q-ind2", "indep", "Woher kommen deine Anlage-Ideen meistens?", "Quellen prägen Entscheidungen – Social Media belohnt Aufregung, nicht Qualität.",
+    [["Social Media und Freunde", 0.2, "fomo"], ["Nachrichten und Schlagzeilen", 0.5, null], ["Eigene Analyse", 0.8, null], ["Fester Plan, z. B. ETF-Sparplan", 1, null]]],
+  ["q-cal1", "calib", "Wie gut kannst du im Vergleich zu anderen Privatanlegern Aktien auswählen?", "Über 70 % halten sich für besser als den Durchschnitt.",
+    [["Deutlich besser", 0.1, "overconf"], ["Etwas besser", 0.4, "overconf"], ["Durchschnittlich", 0.85, null], ["Weiß ich ehrlich nicht", 1, null]]],
+  ["q-cal2", "calib", "Schätze: Wie viele aktiv gemanagte Aktienfonds schlagen über 15 Jahre ihren Vergleichsindex?", "Studien (z. B. S&P SPIVA) zeigen: nur rund jeder zehnte.",
+    [["Etwa 70 %", 0, "overconf"], ["Etwa 50 %", 0.3, null], ["Etwa 30 %", 0.6, null], ["Etwa 10 %", 1, null]]],
+  ["q-dis1", "disc", "Aktie A liegt 30 % im Plus, Aktie B 30 % im Minus. Du brauchst Geld. Was verkaufst du?", "Der Dispositionseffekt: Gewinne werden gern mitgenommen, Verluste ‚ausgesessen‘.",
+    [["A, den Gewinner", 0.2, "dispo"], ["B, damit der Ärger weg ist", 0.5, null], ["Beide je zur Hälfte", 0.6, null], ["Die mit den schlechteren Aussichten", 1, null]]],
+  ["q-dis2", "disc", "Eine Aktie fiel von 100 € auf 60 €. Was stimmt?", "Der Ankereffekt: Der alte Preis fühlt sich ‚richtig‘ an, ist aber kein Maßstab.",
+    [["Sie ist jetzt günstig", 0.1, "anchor"], ["Sie muss wieder auf 100 € steigen", 0, "anchor"], ["Der alte Preis sagt nichts über den heutigen Wert", 1, null]]],
+  ["q-dis3", "disc", "Du bekommst 2.000 € Steuererstattung. Was machst du?", "Mentale Buchführung: Geld aus ‚Extra-Töpfen‘ wird oft leichtsinniger ausgegeben.",
+    [["Heißer Tipp – ist ja Bonusgeld", 0, "mental"], ["Ich gönne mir alles davon", 0.3, "mental"], ["Notgroschen oder Schulden zuerst", 0.9, null], ["Wie normales Geld nach meinem Plan", 1, null]]],
+  ["q-kn1", "know", "100 € liegen 5 Jahre bei 2 % Zinsen pro Jahr. Wie viel hast du danach?", "Grundfrage 1 (Zinseszins) aus der Finanzwissen-Forschung von Lusardi & Mitchell.",
+    [["Mehr als 110 €", 1, null], ["Genau 110 €", 0.3, null], ["Weniger als 110 €", 0, null], ["Weiß nicht", 0, null]]],
+  ["q-kn2", "know", "Dein Zins ist 1 %, die Inflation 2 %. Was kannst du dir nach einem Jahr kaufen?", "Grundfrage 2 (Inflation): Real verlierst du hier jedes Jahr etwa 1 %.",
+    [["Mehr als heute", 0, null], ["Genauso viel", 0, null], ["Weniger als heute", 1, null], ["Weiß nicht", 0, null]]],
+  ["q-kn3", "know", "„Eine einzelne Aktie ist meist sicherer als ein breiter Aktienfonds.“", "Grundfrage 3 (Streuung): Ein Fonds verteilt das Risiko auf viele Firmen.",
+    [["Stimmt", 0, null], ["Stimmt nicht", 1, null], ["Weiß nicht", 0, null]]],
+  ["q-kn4", "know", "Welchen Anteil deines Aktien-Gelds würdest du in deutsche Firmen stecken?", "Deutschland macht rund 2 % des Welt-Aktienmarkts aus.",
+    [["Mehr als 60 %", 0.15, "home"], ["30 bis 60 %", 0.45, "home"], ["10 bis 30 %", 0.8, null], ["So viel wie im Welt-ETF", 1, null]]],
+];
+
+const INVESTOR_TYPES = {
+  safe: { name: "Sicherheits-Typ", emoji: "🛡️", text: "Du schützt dein Geld zuerst. Das bewahrt dich vor großen Fehlern, kann aber Rendite kosten – vor allem durch Inflation.",
+    strength: "Kaum Gefahr von Zockerei und Panik.", risk: "Zu viel Tagesgeld verliert real an Wert.", tips: ["Ein kleiner, breiter ETF-Sparplan ist ein guter erster Schritt.", "Lege den Notgroschen fest – alles darüber darf langfristig arbeiten.", "Spiele im Simulator ‚Vorsichtig‘ gegen ‚Ausgewogen‘ mit Inflation durch."] },
+  feel: { name: "Gefühls-Typ", emoji: "🌊", text: "Stimmungen, Schlagzeilen und Kursbewegungen beeinflussen dich stark. Das ist menschlich – aber teuer.",
+    strength: "Du bist aufmerksam und reagierst schnell.", risk: "Kaufen im Hype, Verkaufen in der Panik.", tips: ["Schreibe deinen Krisenplan und lies ihn bei jedem Rückgang.", "Automatisiere mit Sparplänen – dann entscheidet der Plan.", "Schau nur einmal im Monat ins Depot."] },
+  adventure: { name: "Abenteuer-Typ", emoji: "🚀", text: "Du liebst Chancen und traust dir viel zu. Mut ist gut – Selbstüberschätzung führt aber zu Klumpenrisiken.",
+    strength: "Du nutzt Chancen, die andere übersehen.", risk: "Zu wenig Streuung, zu viel Handel.", tips: ["Höchstens 10 % für ‚Spielgeld‘, der Rest breit gestreut.", "Vergleiche jede Idee mit dem Welt-ETF als Benchmark.", "Mache den Crash-Test im Simulator mit deinem Depot."] },
+  analyst: { name: "Analyse-Typ", emoji: "🔬", text: "Du denkst nach, kennst die Grundlagen und schätzt dich realistisch ein. Achte nur darauf, nicht zu viel zu optimieren.",
+    strength: "Fundierte, ruhige Entscheidungen.", risk: "Analyse-Lähmung oder zu häufiges Umschichten.", tips: ["Lege feste Rebalancing-Termine fest (z. B. einmal im Jahr).", "Nutze Korrelationen und Drawdown im Depot-Bereich.", "Teste Absicherungen im Strategie-Labor."] },
+  plan: { name: "Planungs-Typ", emoji: "🧭", text: "Du bist ausgewogen: bereit für Risiko, aber mit Regeln. Das ist die beste Basis für langfristigen Erfolg.",
+    strength: "Disziplin und Geduld.", risk: "Pläne veralten, wenn sich das Leben ändert.", tips: ["Prüfe einmal im Jahr Ziele und Aufteilung.", "Erhöhe die Sparrate bei jeder Gehaltserhöhung.", "Dokumentiere deine Regeln – unten im Profil."] },
+};
+
+/** Wertet den Fragebogen aus: Werte je Dimension, Denkfallen, Typ, gemessenes Risiko */
+function psychResult(answers) {
+  const dims = {};
+  const sums = {};
+  const biasHits = {};
+  let answered = 0;
+  for (const [id, dim, , , opts] of PSYCH_QUESTIONS) {
+    const k = answers[id];
+    if (k === undefined || k === null || !opts[k]) continue;
+    answered++;
+    const [, score, bias] = opts[k];
+    sums[dim] = sums[dim] || [0, 0];
+    sums[dim][0] += score; sums[dim][1] += 1;
+    if (bias) biasHits[bias] = (biasHits[bias] || 0) + 1;
+  }
+  for (const d of Object.keys(PSYCH_DIMS)) dims[d] = sums[d] ? sums[d][0] / sums[d][1] : null;
+  // Gegenwartsfalle: "heute" gewählt, aber bei gleichem Abstand in der Zukunft "später"
+  if (answers["q-pat1"] === 0 && answers["q-pat2"] === 1) biasHits.present = (biasHits.present || 0) + 1;
+  const v = (d, f = 0.5) => (dims[d] === null ? f : dims[d]);
+  const lossOpt = answers["q-loss1"];
+  const lambda = lossOpt === undefined ? null : [1.1, 1.5, 2, 3, 4][lossOpt];
+  const measuredRisk = Math.max(1, Math.min(7, Math.round(1 + 6 * (0.55 * v("risk") + 0.25 * v("calm") + 0.2 * v("emo")))));
+  let type = "plan";
+  if (v("risk") < 0.35) type = "safe";
+  else if (v("emo") < 0.45 || v("indep") < 0.4) type = "feel";
+  else if (v("risk") >= 0.65 && v("calib") < 0.55) type = "adventure";
+  else if (v("know") >= 0.75 && v("calib") >= 0.7) type = "analyst";
+  const biases = Object.entries(biasHits).sort((a, b) => b[1] - a[1]).map(([k, n]) => ({ key: k, n, ...BIASES[k] }));
+  return { dims, biases, type, lambda, measuredRisk, answered, total: PSYCH_QUESTIONS.length };
+}
+
+// ---------------------------------------------------------------------
 // Zustand: Profil, Depot, Lernfortschritt
 // ---------------------------------------------------------------------
 function todayIso(offsetDays = 0) {
@@ -793,6 +1054,11 @@ function defaultState() {
       "eth": [1.24, 1950], "gold": [2.15, 1820], "infra": [56.5, 50.0] },
     transactions: [{ date: todayIso(-200), kind: "Einzahlung", asset: "", amount: 40000 }],
     lessons: [],
+    targets: null,          // Zielaufteilung je Anlageklasse (null = passend zum Risikoprofil)
+    plans: [{ id: "world-etf", amount: 150 }, { id: "green-bond", amount: 50 }],   // Sparpläne pro Monat
+    psych: { answers: {}, crisisPlan: "", rules: [], doneAt: "" },   // Anlegerpsychologie
+    newsKey: "",            // optional: kostenloser Finnhub-Schlüssel für mehr Weltnachrichten
+    theme: "schwarz",       // Darstellung: "schwarz" oder "nachtblau"
   };
 }
 
@@ -801,6 +1067,7 @@ class AppState {
   constructor(saved, onSave) {
     this.data = Object.assign(defaultState(), saved || {});
     this.data.profile = Object.assign(defaultState().profile, this.data.profile || {});
+    this.data.psych = Object.assign(defaultState().psych, this.data.psych || {});
     this.assets = makeAssets();
     this.rng = makeRng(Date.now() % 100000);
     this.onSave = onSave || (() => {});
@@ -895,6 +1162,77 @@ class AppState {
     this.addTx("Verkauf", qty * a.price, a.name);
   }
 
+  // --- Portfolio-Management ---
+  /** Alle Positionen mit Wert, Gewicht, Gewinn/Verlust, Tagesänderung und Ertrag */
+  positions() {
+    const tot = Math.max(this.total(), 1);
+    return Object.entries(this.data.holdings).map(([id, [q, avg]]) => {
+      const a = this.assets[id];
+      const value = q * a.price, cost = q * avg;
+      return { id, a, q, avg, value, cost, pl: value - cost, plPct: cost ? value / cost - 1 : 0, weight: value / tot,
+        day: a.dayChange, dayEur: value - value / (1 + a.dayChange), income: value * a.income };
+    });
+  }
+  targets() { return this.data.targets || defaultTargets(this.profile.risk); }
+  /** Ist- und Zielwerte je Anlageklasse und was zu kaufen/verkaufen wäre */
+  rebalancePlan() {
+    const tot = this.total();
+    const cur = Object.fromEntries(this.allocation().map(([c, v]) => [c, v]));
+    const t = this.targets();
+    return ASSET_CLASSES.filter((c) => (t[c] || 0) > 0 || (cur[c] || 0) > 0).map((c) => {
+      const now = cur[c] || 0, goal = (t[c] || 0) * tot;
+      return { cls: c, now, goal, nowPct: now / Math.max(tot, 1), goalPct: t[c] || 0, diff: goal - now };
+    });
+  }
+  /** Führt das Rebalancing im Demo-Depot aus: erst verkaufen, dann kaufen. Gibt ein Protokoll zurück. */
+  rebalance(threshold = 0.01) {
+    const tot = this.total();
+    const plan = this.rebalancePlan();
+    const log = [];
+    for (const p of plan) {
+      if (p.cls === "Cash" || p.diff >= -threshold * tot) continue;
+      let rest = -p.diff;
+      const pos = this.positions().filter((x) => x.a.cls === p.cls).sort((a, b) => b.value - a.value);
+      for (const x of pos) {
+        if (rest <= 1) break;
+        const amt = Math.min(rest, x.value);
+        this.sell(x.id, amt);
+        log.push(`Verkauf ${x.a.name}: ${fmtEur(amt)}`);
+        rest -= amt;
+      }
+    }
+    for (const p of plan) {
+      if (p.cls === "Cash" || p.diff <= threshold * tot) continue;
+      const pos = this.positions().filter((x) => x.a.cls === p.cls).sort((a, b) => b.value - a.value);
+      const id = pos.length ? pos[0].id : CLASS_DEFAULT_ASSET[p.cls];
+      const amt = Math.min(p.diff, this.data.cash);
+      if (!id || amt < 1) continue;
+      try { this.buy(id, amt); log.push(`Kauf ${this.assets[id].name}: ${fmtEur(amt)}`); }
+      catch (err) { log.push(`${this.assets[id].name} übersprungen: ${err.message}`); }
+    }
+    return log;
+  }
+  /** Führt alle Sparpläne einmal aus (ein Monat). */
+  runPlans() {
+    const log = [];
+    for (const p of this.data.plans) {
+      try { this.buy(p.id, p.amount); log.push(`✓ ${this.assets[p.id].name}: ${fmtEur(p.amount)}`); }
+      catch (err) { log.push(`✗ ${this.assets[p.id].name}: ${err.message}`); }
+    }
+    return log;
+  }
+  /** Wert je Anlageklasse über die letzten 365 Tage (für das Flächendiagramm) */
+  classHistory() {
+    const out = {};
+    for (const [k, [q]] of Object.entries(this.data.holdings)) {
+      const c = this.assets[k].cls;
+      out[c] = out[c] || new Array(365).fill(0);
+      for (let i = 0; i < 365; i++) out[c][i] += q * this.assets[k].history[i];
+    }
+    out["Cash"] = new Array(365).fill(this.data.cash);
+    return out;
+  }
+
   // --- Lernen ---
   courseProgress(course) {
     return course.lessons.filter(l => this.data.lessons.includes(l.id)).length / course.lessons.length;
@@ -920,7 +1258,9 @@ class AppState {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { fmtNum, fmtEur, fmtPct, makeAssets, valueMatch, portfolioStats, simulate, futureValue,
     requiredMonthly, blackScholes, derivativeProfit, attackerSuccess, sha256, MiniChain, runChainScript,
-    CityModel, BUILDINGS, GAMES, nash, tournament, AppState, defaultState, COURSES };
+    CityModel, BUILDINGS, GAMES, nash, tournament, AppState, defaultState, COURSES,
+    riskMetrics, drawdownSeries, monthlyReturns, sma, pearson, dailyReturns, concentration, defaultTargets,
+    analyzeNews, newsSentiment, psychResult, PSYCH_QUESTIONS };
 }
 
 
@@ -959,6 +1299,9 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
   back: '<path d="M15 5l-7 7 7 7"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5h.01"/>',
+  news: '<path d="M4 5h13v14H6a2 2 0 0 1-2-2zM17 9h3v8a2 2 0 0 1-2 2h-1"/><path d="M7 9h7M7 12.5h7M7 16h4"/>',
+  profile: '<path d="M12 3a6 6 0 0 0-4 10.5V17h8v-3.5A6 6 0 0 0 12 3z"/><path d="M9.5 20h5M10 8.5a2 2 0 0 1 4 0c0 1.5-2 1.5-2 3"/>',
+  refresh: '<path d="M20 11a8 8 0 0 0-14.6-4.5L4 8M4 4v4h4M4 13a8 8 0 0 0 14.6 4.5L20 16M20 20v-4h-4"/>',
 };
 function icon(name, cls = "") {
   return `<svg class="ic ${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[name]}</svg>`;
@@ -966,7 +1309,9 @@ function icon(name, cls = "") {
 
 const SECTIONS = {
   dashboard: { title: "Übersicht", plain: "Dein Vermögen auf einen Blick" },
-  portfolio: { title: "Mein Depot", plain: "Ein- und auszahlen, kaufen, verkaufen" },
+  portfolio: { title: "Portfolio-Management", plain: "Positionen, Risiko, Rebalancing, Sparpläne" },
+  news: { title: "Nachrichten", plain: "Echte Meldungen – verständlich erklärt" },
+  profile: { title: "Anlegerprofil", plain: "Wie tickst du beim Geld? Psychologie-Check" },
   goals: { title: "Ziele & Strategie", plain: "Bin ich auf Kurs?" },
   simulator: { title: "Simulator", plain: "Zukunft durchspielen – ohne Risiko" },
   learn: { title: "Lernen", plain: "Kurze Lektionen mit Quiz" },
@@ -977,12 +1322,12 @@ const SECTIONS = {
   settings: { title: "Einstellungen", plain: "Profil, Schrift, Datenschutz" },
 };
 const GROUPS = [
-  ["Start", ["dashboard", "portfolio", "goals"]],
-  ["Ausprobieren", ["simulator", "learn"]],
+  ["Start", ["dashboard", "portfolio", "news", "goals"]],
+  ["Du & dein Geld", ["profile", "simulator", "learn"]],
   ["Labore", ["crypto", "city", "strategy"]],
   ["Hilfe", ["assistant", "settings"]],
 ];
-const TABS = ["dashboard", "portfolio", "simulator", "learn"];
+const TABS = ["dashboard", "portfolio", "news", "profile"];
 
 // ---------------------------------------------------------------------
 // Ansichts-Zustand (bleibt beim Neuzeichnen erhalten)
@@ -1011,7 +1356,17 @@ const view = {
   hashText: "Hallo",
   attackQ: 25,
   answer: null,
+  range: "1J",            // Zeitraum der Kursdiagramme
+  bench: true,            // Vergleich mit dem Welt-ETF anzeigen
+  sma: true,              // gleitende Durchschnitte im Asset-Profil
+  pf: { sort: "value", dir: -1, tx: "Alle" },
+  news: { region: "Alle", q: "", topic: "", limit: 30 },
+  psychQuiz: false,
+  psychIdx: 0,
 };
+
+// Nachrichten (werden über preload.js vom Hauptprozess geholt)
+const newsState = { items: [], sources: [], fetchedAt: null, loading: false, live: false, error: "" };
 
 // ---------------------------------------------------------------------
 // Ereignisse: Knöpfe bekommen data-click="…" statt onclick (sicherer)
@@ -1091,7 +1446,7 @@ function progress(v, cls = "") {
   return `<div class="progress ${cls}"><div style="width:${p.toFixed(1)}%"></div></div>`;
 }
 function badge(kind) {
-  const colors = { "ECHTGELD": C.green, "SIMULATION": C.lavender, "LERNEN": C.sky, "DEMODATEN": C.yellow };
+  const colors = { "ECHTGELD": C.green, "SIMULATION": C.lavender, "LERNEN": C.sky, "DEMODATEN": C.yellow, "LIVE": C.green };
   return `<span class="badge" style="color:${colors[kind]};border-color:${colors[kind]}55;background:${colors[kind]}1f">${kind}</span>`;
 }
 function change(v) {
@@ -1153,13 +1508,19 @@ function confirmSheet(title, text, okText = "Ja") {
 }
 
 // ---------------------------------------------------------------------
-// Diagramme (SVG, im Stil von Swift Charts)
+// Diagramme (SVG, im Stil von Swift Charts) – mit Maus-Info (Tooltip)
 // ---------------------------------------------------------------------
 let chartSeq = 0;
-function lineChart({ series, band = null, labels = [], h = 220, fmtY = fmtCompact, zero = false, W = 800 }) {
+const CHARTS = new Map();   // Daten je Diagramm für die Maus-Info
+
+/**
+ * Liniendiagramm. Jede Reihe: { name, color, values, start, area, fill, fillTo, baseY, dashed, width, noLine, pos }
+ * values = Werte für die Maus-Info, pos = Höhe im Diagramm (falls anders, z. B. gestapelt)
+ */
+function lineChart({ series, band = null, labels = [], h = 220, fmtY = fmtCompact, zero = false, W = 800, tipX = null, fmtTip = null }) {
   const padR = 18, padT = 14, padB = 28;
   const all = [];
-  series.forEach((s) => all.push(...s.values));
+  series.forEach((s) => all.push(...(s.pos || s.values)));
   if (band) { all.push(...band[0], ...band[1]); }
   if (zero) all.push(0);
   let lo = Math.min(...all), hi = Math.max(...all);
@@ -1168,45 +1529,105 @@ function lineChart({ series, band = null, labels = [], h = 220, fmtY = fmtCompac
   lo -= span * 0.05; hi += span * 0.05;
   const yLabels = [0, 1, 2, 3, 4].map((k) => fmtY(lo + (hi - lo) * k / 4));
   const padL = 18 + 7.6 * Math.max(...yLabels.map((t) => t.length));
-  const n = Math.max(...series.map((s) => s.values.length));
+  const n = Math.max(...series.map((s) => (s.start || 0) + (s.pos || s.values).length));
   const X = (i) => padL + (W - padL - padR) * (n <= 1 ? 0 : i / (n - 1));
   const Y = (v) => padT + (h - padT - padB) * (1 - (v - lo) / (hi - lo));
+  const f = (v) => v.toFixed(1);
   const id = "g" + (++chartSeq);
-  let out = `<svg class="chart" viewBox="0 0 ${W} ${h}" preserveAspectRatio="xMidYMid meet">`;
+  let out = `<svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${h}" preserveAspectRatio="xMidYMid meet">`;
   for (let k = 0; k <= 4; k++) {
     const y = Y(lo + (hi - lo) * k / 4);
-    out += `<line x1="${padL}" x2="${W - padR}" y1="${y}" y2="${y}" class="grid"/><text x="${padL - 8}" y="${y + 4}" text-anchor="end" class="axis">${esc(yLabels[k])}</text>`;
+    out += `<line x1="${f(padL)}" x2="${W - padR}" y1="${f(y)}" y2="${f(y)}" class="grid"/><text x="${f(padL - 8)}" y="${f(y + 4)}" text-anchor="end" class="axis">${esc(yLabels[k])}</text>`;
   }
-  if (zero && lo < 0 && hi > 0) out += `<line x1="${padL}" x2="${W - padR}" y1="${Y(0)}" y2="${Y(0)}" class="zero"/>`;
+  if (zero && lo < 0 && hi > 0) out += `<line x1="${f(padL)}" x2="${W - padR}" y1="${f(Y(0))}" y2="${f(Y(0))}" class="zero"/>`;
   if (band) {
-    const top = band[1].map((v, i) => `${X(i)},${Y(v)}`).join(" ");
-    const bottom = band[0].map((v, i) => `${X(i)},${Y(v)}`).reverse().join(" ");
+    const top = band[1].map((v, i) => `${f(X(i))},${f(Y(v))}`).join(" ");
+    const bottom = band[0].map((v, i) => `${f(X(i))},${f(Y(v))}`).reverse().join(" ");
     out += `<polygon points="${top} ${bottom}" fill="${C.purple}" fill-opacity="0.28"/>`;
   }
   series.forEach((s, si) => {
-    const pts = s.values.map((v, i) => `${X(i)},${Y(v)}`);
-    if (s.area) {
-      out += `<defs><linearGradient id="${id}-${si}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${s.color}" stop-opacity="0.35"/><stop offset="1" stop-color="${s.color}" stop-opacity="0"/></linearGradient></defs>`;
-      out += `<polygon points="${X(0)},${h - padB} ${pts.join(" ")} ${X(s.values.length - 1)},${h - padB}" fill="url(#${id}-${si})"/>`;
+    const vals = s.pos || s.values, s0 = s.start || 0;
+    const pts = vals.map((v, i) => `${f(X(i + s0))},${f(Y(v))}`);
+    if (s.fill) {
+      const base = s.fillTo
+        ? s.fillTo.map((v, i) => `${f(X(i + s0))},${f(Y(v))}`).reverse().join(" ")
+        : `${f(X(vals.length - 1 + s0))},${f(Y(s.baseY || 0))} ${f(X(s0))},${f(Y(s.baseY || 0))}`;
+      out += `<polygon points="${pts.join(" ")} ${base}" fill="${s.color}" fill-opacity="${s.fill}"/>`;
     }
-    out += `<polyline points="${pts.join(" ")}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.4}" ${s.dashed ? 'stroke-dasharray="6 5"' : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
+    if (s.area) {
+      out += `<defs><linearGradient id="${id}-${si}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${s.color}" stop-opacity="0.38"/><stop offset="1" stop-color="${s.color}" stop-opacity="0"/></linearGradient></defs>`;
+      out += `<polygon points="${f(X(s0))},${h - padB} ${pts.join(" ")} ${f(X(vals.length - 1 + s0))},${h - padB}" fill="url(#${id}-${si})"/>`;
+    }
+    if (!s.noLine) out += `<polyline points="${pts.join(" ")}" fill="none" stroke="${s.color}" stroke-width="${s.width || 2.4}" ${s.dashed ? 'stroke-dasharray="6 5"' : ""} stroke-linejoin="round" stroke-linecap="round"/>`;
   });
   labels.forEach(([i, text]) => {
     const anchor = i === 0 ? "start" : i >= n - 1 ? "end" : "middle";
-    out += `<text x="${X(i)}" y="${h - 8}" text-anchor="${anchor}" class="axis">${esc(text)}</text>`;
+    out += `<text x="${f(X(i))}" y="${h - 8}" text-anchor="${anchor}" class="axis">${esc(text)}</text>`;
   });
-  return out + "</svg>";
+  out += `<g class="hover"></g></svg>`;
+  CHARTS.set(id, { X, Y, n, W, h, padT, padB, series, tipX, fmt: fmtTip || fmtY });
+  return `<div class="chart-wrap">${out}<div class="chart-tip"></div></div>`;
 }
+
+/** Gestapeltes Flächendiagramm (z. B. Vermögen je Anlageklasse) */
+function stackedArea(layers, opts = {}) {
+  let below = new Array(layers[0].values.length).fill(0);
+  const series = layers.map((l) => {
+    const top = l.values.map((v, i) => below[i] + v);
+    const s = { name: l.name, color: l.color, values: l.values, pos: top, fill: 0.62, fillTo: below, width: 1.2 };
+    below = top;
+    return s;
+  });
+  return lineChart({ ...opts, series, zero: true });
+}
+
+// Maus-Info: senkrechte Linie, Punkte und Werte an der Mausposition
+let hoverSvg = null;
+function clearHover() {
+  if (!hoverSvg) return;
+  const g = hoverSvg.querySelector(".hover");
+  if (g) g.innerHTML = "";
+  const tip = hoverSvg.parentNode && hoverSvg.parentNode.querySelector(".chart-tip");
+  if (tip) tip.classList.remove("on");
+  hoverSvg = null;
+}
+document.addEventListener("pointermove", (ev) => {
+  const svg = ev.target && ev.target.closest ? ev.target.closest("svg[data-chart]") : null;
+  if (svg !== hoverSvg) clearHover();
+  if (!svg) return;
+  const m = CHARTS.get(svg.getAttribute("data-chart"));
+  if (!m || !m.series.some((s) => s.name)) return;
+  hoverSvg = svg;
+  const r = svg.getBoundingClientRect();
+  const sx = (ev.clientX - r.left) / r.width * m.W;
+  const i = Math.max(0, Math.min(m.n - 1, Math.round((sx - m.X(0)) / ((m.X(m.n - 1) - m.X(0)) || 1) * (m.n - 1))));
+  const x = m.X(i);
+  let g = `<line x1="${x}" x2="${x}" y1="${m.padT}" y2="${m.h - m.padB}" class="cross"/>`;
+  let rows = "";
+  for (const s of m.series) {
+    const k = i - (s.start || 0);
+    if (!s.name || k < 0 || k >= s.values.length) continue;
+    g += `<circle cx="${x}" cy="${m.Y((s.pos || s.values)[k])}" r="4.5" fill="${s.color}" class="cross-dot"/>`;
+    rows = `<div class="tip-row"><i style="background:${s.color}"></i><span>${esc(s.name)}</span><b>${esc(m.fmt(s.values[k]))}</b></div>` + rows;
+  }
+  svg.querySelector(".hover").innerHTML = g;
+  const tip = svg.parentNode.querySelector(".chart-tip");
+  tip.innerHTML = (m.tipX ? `<div class="tip-h">${esc(m.tipX(i))}</div>` : "") + rows;
+  const px = x / m.W * r.width;
+  tip.style.left = px + "px";
+  tip.classList.toggle("flip", px > r.width * 0.6);
+  tip.classList.add("on");
+});
 
 function donut(slices, centerText, size = 180) {
   const r = 70, cx = 90, cy = 90, circ = 2 * Math.PI * r;
   let offset = 0;
   let out = `<svg class="donut" viewBox="0 0 180 180" width="${size}" height="${size}">`;
-  out += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(255,255,255,0.06)" stroke-width="22"/>`;
+  out += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="rgba(255,255,255,0.05)" stroke-width="22"/>`;
   for (const [name, , share] of slices) {
     const len = Math.max(0, share * circ - 2);
     out += `<circle cx="${cx}" cy="${cy}" r="${r}" fill="none" stroke="${CLASS_COLORS[name] || C.gray}" stroke-width="22"
-      stroke-dasharray="${len} ${circ - len}" stroke-dashoffset="${-offset}" transform="rotate(-90 ${cx} ${cy})"/>`;
+      stroke-dasharray="${len} ${circ - len}" stroke-dashoffset="${-offset}" transform="rotate(-90 ${cx} ${cy})"><title>${esc(name)}: ${fmtPct(share)}</title></circle>`;
     offset += share * circ;
   }
   out += `<text x="${cx}" y="${cy - 4}" text-anchor="middle" class="donut-small">Gesamt</text>`;
@@ -1215,8 +1636,8 @@ function donut(slices, centerText, size = 180) {
 }
 
 function bars(values, labels, { colors = null, fmt = fmtCompact, h = 210, W = 800 } = {}) {
-  const padL = 14, padR = 14, padT = 22, padB = 30;
   const hi = Math.max(0, ...values), lo = Math.min(0, ...values);
+  const padL = 14, padR = 14, padT = 22, padB = lo < 0 ? 46 : 30;   // Platz für Werte unter negativen Balken
   const span = hi - lo || 1;
   const n = values.length;
   const slot = (W - padL - padR) / n;
@@ -1228,7 +1649,7 @@ function bars(values, labels, { colors = null, fmt = fmtCompact, h = 210, W = 80
     const x = padL + slot * i + (slot - bw) / 2;
     const y1 = Y(Math.max(v, 0)), y2 = Y(Math.min(v, 0));
     const color = colors ? colors[i % colors.length] : C.blue;
-    out += `<rect x="${x}" y="${y1}" width="${bw}" height="${Math.max(1, y2 - y1)}" rx="6" fill="${color}"/>`;
+    out += `<rect x="${x}" y="${y1}" width="${bw}" height="${Math.max(1, y2 - y1)}" rx="6" fill="${color}"><title>${esc(labels[i])}: ${esc(fmt(v))}</title></rect>`;
     out += `<text x="${x + bw / 2}" y="${v >= 0 ? y1 - 6 : y2 + 14}" text-anchor="middle" class="bar-val">${esc(fmt(v))}</text>`;
     out += `<text x="${x + bw / 2}" y="${h - 9}" text-anchor="middle" class="axis">${esc(labels[i])}</text>`;
   });
@@ -1239,6 +1660,42 @@ function sparkline(values, color) {
   const lo = Math.min(...values), hi = Math.max(...values);
   const pts = values.map((v, i) => `${(i * 110 / (values.length - 1)).toFixed(1)},${(28 - 24 * (v - lo) / ((hi - lo) || 1)).toFixed(1)}`).join(" ");
   return `<svg class="spark" viewBox="0 0 110 32"><polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linejoin="round"/></svg>`;
+}
+
+/** Netzdiagramm (Radar) für das Anlegerprofil, Werte 0–1 */
+function radar(items) {
+  const cx = 170, cy = 160, R = 112, n = items.length;
+  const pt = (k, r) => [cx + r * Math.sin(2 * Math.PI * k / n), cy - r * Math.cos(2 * Math.PI * k / n)];
+  const poly = (r) => items.map((_, k) => pt(k, r).map((v) => v.toFixed(1)).join(",")).join(" ");
+  let out = `<svg class="radar" viewBox="-40 0 420 320">`;
+  for (const q of [0.25, 0.5, 0.75, 1]) out += `<polygon points="${poly(R * q)}" class="radar-ring"/>`;
+  items.forEach((_, k) => { const [x, y] = pt(k, R); out += `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" class="radar-ring"/>`; });
+  const data = items.map((it, k) => pt(k, R * (it.value === null ? 0 : Math.max(0.04, it.value))));
+  out += `<polygon points="${data.map((p) => p.map((v) => v.toFixed(1)).join(",")).join(" ")}" class="radar-area"/>`;
+  data.forEach(([x, y], k) => { if (items[k].value !== null) out += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="4" class="radar-dot"><title>${esc(items[k].label)}: ${fmtPct(items[k].value, 0)}</title></circle>`; });
+  items.forEach((it, k) => {
+    const [x, y] = pt(k, R + 20);
+    const anchor = Math.abs(x - cx) < 8 ? "middle" : x > cx ? "start" : "end";
+    out += `<text x="${x.toFixed(1)}" y="${(y + 4).toFixed(1)}" text-anchor="${anchor}" class="radar-label">${esc(it.label)}</text>`;
+  });
+  return out + "</svg>";
+}
+
+// Zeiträume und Datumsbeschriftung für Kursdiagramme
+const RANGES = { "1M": 30, "3M": 90, "6M": 180, "1J": 365 };
+function dayDate(i, n) { return new Date(Date.now() - (n - 1 - i) * 86400000); }
+function dayLabel(i, n) { return dayDate(i, n).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }); }
+function timeLabels(n, count = 6) {
+  const out = [];
+  for (let k = 0; k < count; k++) {
+    const i = Math.round(k * (n - 1) / (count - 1));
+    const d = dayDate(i, n);
+    out.push([i, n > 120 ? d.toLocaleDateString("de-DE", { month: "short", year: "2-digit" }) : d.toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit" })]);
+  }
+  return out;
+}
+function rangeSelect() {
+  return segmented(Object.keys(RANGES), view.range, (r) => { view.range = r; render(); });
 }
 
 // ---------------------------------------------------------------------
@@ -1266,6 +1723,8 @@ function render({ top = false } = {}) {
   const detail = $("detail");
   const scroll = detail.scrollTop;
   ACT.s.clear();
+  CHARTS.clear();
+  hoverSvg = null;
   actScope = "s";
   afterRender.length = 0;
 
@@ -1282,22 +1741,31 @@ function render({ top = false } = {}) {
       ? `<button class="nav-back" data-click="${on(pop)}">${icon("back")} ${esc(SECTIONS[view.section].title)}</button>`
       : `<button class="nav-menu" data-click="${on(() => { view.menuOpen = !view.menuOpen; render(); })}">${icon("more")}</button>`}</div>
     <div class="nav-title">${esc(navTitle)}</div>
-    <div class="nav-right"><span class="live-dot">●</span> Live</div>`;
+    <div class="nav-right"><span class="clock">${new Date().toLocaleDateString("de-DE", { weekday: "short", day: "2-digit", month: "short" })}</span><span class="live-dot">●</span> Live</div>`;
+  ensureTicker();
   $("screen").innerHTML = body +
-    `<p class="footnote">Hinweis: Alle Kurse, Nachrichten und Kennzahlen sind Demodaten. Keine Anlageberatung. Simulationen sind keine Prognosen.</p>`;
+    `<p class="footnote">Hinweis: Kurse, Depot und Kennzahlen sind Demodaten. Nachrichten stammen aus öffentlichen Quellen (tagesschau.de, Google News, CNBC, MarketWatch). Keine Anlageberatung. Simulationen sind keine Prognosen.</p>`;
   document.body.classList.toggle("menu-open", view.menuOpen);
   detail.scrollTop = top ? 0 : scroll;
   afterRender.forEach((fn) => fn());
 }
 
+/** Laufband mit Live-Kursen unter der Navigationsleiste (wird nur einmal gebaut) */
+function ensureTicker() {
+  if ($("ticker")) return;
+  const items = ["world-etf", "usa500", "btc", "eth", "gold", "oil", "copper", "green-bond", "clean", "reit-res", "infra", "wheat"]
+    .map((id) => { const a = st.assets[id]; return `<span class="tick"><b>${a.symbol}</b> <span data-live-price="${id}">${fmtNum(a.price, a.price < 10 ? 3 : 2)} €</span> <span data-live-change="${id}">${change(a.dayChange)}</span></span>`; }).join("");
+  $("navbar").insertAdjacentHTML("afterend", `<div id="ticker"><div class="ticker-track">${items}${items}</div></div>`);
+}
+
 function sidebarHtml() {
   const simple = st.profile.simple;
-  let out = `<div class="brand"><div class="brand-icon">${icon("simulator")}</div><div><div class="brand-name">${APP_NAME}</div><div class="brand-claim">${APP_CLAIM}</div></div></div>`;
+  let out = `<div class="brand"><div class="brand-icon"><span class="mono-logo">CS</span></div><div class="brand-text"><div class="brand-name">${APP_NAME}</div><div class="brand-claim">${APP_CLAIM}</div></div></div>`;
   for (const [group, ids] of GROUPS) {
     out += `<div class="side-group">${group}</div>`;
     for (const id of ids) {
       const s = SECTIONS[id];
-      out += `<button class="side-item ${view.section === id ? "on" : ""}" data-click="${on(() => navigate(id))}">
+      out += `<button class="side-item ${view.section === id ? "on" : ""}" title="${s.title}" data-click="${on(() => navigate(id))}">
         <span class="side-icon">${icon(id)}</span><span class="side-text">${s.title}${simple ? `<small>${s.plain}</small>` : ""}</span></button>`;
     }
   }
@@ -1307,7 +1775,8 @@ function sidebarHtml() {
 }
 
 function tabbarHtml() {
-  let out = TABS.map((id) => `<button class="${view.section === id && !view.menuOpen ? "on" : ""}" data-click="${on(() => navigate(id))}">${icon(id)}<span>${SECTIONS[id].title.replace("Mein ", "")}</span></button>`).join("");
+  const short = { portfolio: "Depot", profile: "Profil" };
+  let out = TABS.map((id) => `<button class="${view.section === id && !view.menuOpen ? "on" : ""}" data-click="${on(() => navigate(id))}">${icon(id)}<span>${short[id] || SECTIONS[id].title}</span></button>`).join("");
   out += `<button class="${view.menuOpen || !TABS.includes(view.section) ? "on" : ""}" data-click="${on(() => { view.menuOpen = !view.menuOpen; render(); })}">${icon("more")}<span>Mehr</span></button>`;
   return out;
 }
@@ -1343,22 +1812,24 @@ const PAGES = {};
 // ---------------------------------------------------------------------
 PAGES.dashboard = () => {
   const name = st.profile.name;
-  const hist = st.history();
+  const histAll = st.history();
   const total = st.total();
   const r = st.riskScore();
   const diff = r - st.profile.risk;
+  const m = riskMetrics(histAll);
+  const pos = st.positions();
+  const dayEur = pos.reduce((s, x) => s + x.dayEur, 0);
 
-  const monthsShort = ["Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt", "Nov", "Dez"];
-  const now = new Date();
-  const labels = [];
-  for (let i = 0; i < 12; i++) labels.push([Math.round(i * 364 / 11), monthsShort[(now.getMonth() + 1 + i) % 12]]);
-
-  const tiles = `<div class="tiles">
-    ${tile("Gesamtvermögen", `<span data-live="total">${fmtEur(total)}</span>`, change(total / hist[hist.length - 31] - 1) + " (30 Tage)")}
+  const tiles = `<div class="tiles six">
+    ${tile("Gesamtvermögen", `<span data-live="total">${fmtEur(total)}</span>`, change(total / histAll[histAll.length - 31] - 1) + " (30 Tage)")}
+    ${tile("Heute", `<span class="${dayEur >= 0 ? "pos" : "neg"}">${dayEur >= 0 ? "+" : "−"}${fmtEur(Math.abs(dayEur))}</span>`, change(dayEur / Math.max(total - dayEur, 1)))}
+    ${tile("Rendite (12 Monate)", change(m.ret), "ohne Einzahlungen")}
     ${tile("Monatlicher Cashflow", fmtEur(st.monthlyIncome()), "Mieten, Dividenden, Zinsen")}
-    ${tile("Rendite (12 Monate)", change(total / hist[0] - 1), "ohne Einzahlungen")}
     ${tile("Risiko (Portfolio)", fmtNum(r, 1) + " / 7", diff > 1 ? "höher als dein Profil" : "passt zu deinem Profil", diff > 1 ? C.yellow : "")}
+    ${tile("Sharpe-Quote", fmtNum(m.sharpe, 2), "Rendite je Risiko-Einheit")}
   </div>`;
+
+  const perf = performanceChart(histAll, { h: 300, W: 760 });
 
   const slices = st.allocation();
   const legend = slices.map(([n, v, s]) => `<div class="legend"><i style="background:${CLASS_COLORS[n] || C.gray}"></i><span>${n}</span><b>${fmtPct(s)}</b><em>${fmtEur(v)}</em></div>`).join("");
@@ -1375,13 +1846,9 @@ PAGES.dashboard = () => {
     return `<div class="goal"><div class="row"><span>${v}</span><b class="right">${fmtPct(s, 0)}</b></div>${progress(s)}</div>`;
   }).join("");
 
-  const markets = ["world-etf", "btc", "gold", "reit-res", "oil", "clean", "infra", "green-bond"].map((id) => assetRow(st.assets[id])).join("");
+  const markets = ["world-etf", "usa500", "btc", "gold", "reit-res", "oil", "clean", "green-bond"].map((id) => assetRow(st.assets[id])).join("");
 
-  const news = NEWS.map(([title, hours, sent, meaning]) => {
-    const col = { "+": C.green, "-": C.red, "=": C.lavender }[sent];
-    return `<div class="news"><i style="background:${col}"></i><div><b>${title}</b> <span class="caption">· vor ${hours} Std.</span>
-      <p><span class="lav">Was bedeutet das für mich?</span> ${meaning}</p></div></div>`;
-  }).join("");
+  const news = currentNews().slice(0, 6).map((it) => newsItemHtml(it, { compact: true })).join("") || `<p class="muted">Nachrichten werden geladen …</p>`;
 
   const cycle = ["Verstehen", "Ausprobieren", "Simulieren", "Analysieren", "Strategie", "Umsetzen"]
     .map((s, i) => `<div class="cycle-step"><span>${i + 1}</span>${s}</div>`).join(`<div class="cycle-arrow">→</div>`);
@@ -1389,18 +1856,48 @@ PAGES.dashboard = () => {
   return screen(name ? `Hallo ${esc(name)}!` : "Hallo!", "Dein Vermögen. Deine Ziele. Deine Möglichkeiten.", null, `
     ${tiles}
     <div class="grid2 wide-left">
-      ${card("Deine Performance (12 Monate)", lineChart({ series: [{ values: hist, color: C.blue, area: true }], labels, h: 300, W: 560 }), { iconName: "simulator" })}
+      ${card("Deine Performance", perf, { iconName: "simulator", trailing: rangeSelect() })}
       ${card("Portfolio-Verteilung", `<div class="donut-wrap">${donut(slices, fmtCompact(total) + " €")}<div class="legends">${legend}</div></div>`, { iconName: "portfolio" })}
     </div>
-    <div class="grid2">
+    <div class="grid3">
+      ${card("Depot-Heatmap (heute)", heatmapHtml(pos), { iconName: "portfolio", trailing: "Größe = Anteil" })}
       ${card("Deine Ziele", goals + btn("Ziele bearbeiten", () => navigate("goals"), { secondary: true, small: true }), { iconName: "goals" })}
       ${card("Passt dein Depot zu dir?", values + hint("Jede Anlage wird mit ihrem Anteil am Depot und ihrer Punktzahl für den Wert gewichtet. Tippe unten auf ein Asset, um die Begründung zu sehen."), { iconName: "learn" })}
     </div>
-    ${card("Charts & Daten", `<div class="list">${markets}</div>`, { iconName: "simulator", trailing: "Tippen für Profil" })}
-    ${card("Top News", news, { iconName: "info" })}
+    <div class="grid2">
+      ${card("Märkte", `<div class="list">${markets}</div>`, { iconName: "simulator", trailing: "Tippen für Profil" })}
+      ${card(`Top News ${newsState.live ? `<span class="live-pill">LIVE</span>` : ""}`, news + btn("Alle Nachrichten →", () => navigate("news"), { secondary: true, small: true }), { iconName: "news" })}
+    </div>
     ${card("Lernkreislauf", `<div class="cycle">${cycle}</div>`, { iconName: "learn" })}
   `);
 };
+
+/** Wertentwicklung im gewählten Zeitraum, optional mit Welt-ETF als Vergleich (Benchmark) */
+function performanceChart(histAll, { h = 280, W = 760 } = {}) {
+  const n = RANGES[view.range];
+  const hist = histAll.slice(-n);
+  const series = [{ name: "Dein Depot", values: hist, color: C.blue, area: true }];
+  if (view.bench) {
+    const w = st.assets["world-etf"].history.slice(-n);
+    series.push({ name: "Welt-ETF (Vergleich)", values: w.map((v) => hist[0] * v / w[0]), color: C.lavender, dashed: true, width: 1.8 });
+  }
+  const ret = hist[hist.length - 1] / hist[0] - 1;
+  const bret = view.bench ? series[1].values[n - 1] / hist[0] - 1 : 0;
+  return lineChart({ series, labels: timeLabels(n), h, W, tipX: (i) => dayLabel(i, n), fmtTip: (v) => fmtEur(v) }) +
+    `<div class="chart-foot"><span>Zeitraum: ${change(ret)}</span>${view.bench ? `<span class="muted">Welt-ETF: ${change(bret)}</span>` : ""}
+      <span class="spacer"></span>${toggle("Vergleich mit Welt-ETF", view.bench, (v) => { view.bench = v; render(); })}</div>`;
+}
+
+/** Kacheln je Position: Größe = Anteil am Depot, Farbe = Tagesänderung */
+function heatmapHtml(pos) {
+  if (!pos.length) return `<p class="muted">Noch keine Positionen.</p>`;
+  return `<div class="heatmap">${pos.slice().sort((a, b) => b.weight - a.weight).map((x) => {
+    const k = Math.min(Math.abs(x.day) / 0.03, 1);
+    const col = x.day >= 0 ? `rgba(61, 220, 151, ${0.18 + 0.6 * k})` : `rgba(255, 93, 115, ${0.18 + 0.6 * k})`;
+    return `<button class="hm" style="flex:${Math.max(x.weight * 100, 6).toFixed(1)} 1 90px;background:${col}" data-click="${on(() => push({ type: "asset", id: x.id }))}">
+      <b>${x.a.symbol}</b><span>${fmtPct(x.day, 2, true)}</span><small>${fmtPct(x.weight, 0)}</small></button>`;
+  }).join("")}</div>`;
+}
 
 function assetRow(a) {
   return `<button class="list-row" data-click="${on(() => push({ type: "asset", id: a.id }))}">
@@ -1422,11 +1919,45 @@ function pageAsset(id) {
   const { total, riskFit, parts } = valueMatch(a, p);
   const verdict = total >= 0.75 ? "Passt sehr gut zu dir" : total >= 0.55 ? "Passt teilweise" : total >= 0.35 ? "Passt eher nicht" : "Widerspricht deinen Zielen";
   const locked = a.course && !st.courseDone(a.course);
+  const fmtP = (v) => fmtNum(v, v < 10 ? 2 : 0);
+  const fmtTipP = (v) => fmtNum(v, v < 10 ? 3 : 2) + " €";
+
+  const n = RANGES[view.range];
+  const hist = a.history.slice(-n);
+  const series = [{ name: a.name, values: hist, color: CLASS_COLORS[a.cls], area: true }];
+  if (view.sma && a.vol > 0) {
+    const s20 = sma(a.history, 20).slice(-n), s50 = sma(a.history, 50).slice(-n);
+    series.push({ name: "Ø 20 Tage", values: s20, start: n - s20.length, color: C.yellow, width: 1.6 });
+    series.push({ name: "Ø 50 Tage", values: s50, start: n - s50.length, color: C.sky, width: 1.6, dashed: true });
+  }
+  const m = riskMetrics(a.history);
+  const hi52 = Math.max(...a.history), lo52 = Math.min(...a.history);
 
   const priceCard = card(null, `
-    <div class="price-big"><span data-live-price="${id}">${fmtNum(a.price, 2)} €</span> <small data-live-change="${id}">${change(a.dayChange)}</small> <small class="muted">heute</small></div>
-    ${lineChart({ series: [{ values: a.history, color: CLASS_COLORS[a.cls], area: true }], h: 230, fmtY: (v) => fmtNum(v, v < 10 ? 2 : 0) })}
-    ${holding ? `<p>Du besitzt <b>${fmtNum(holding[0], 4)}</b> Stück = <b>${fmtEur(holding[0] * a.price)}</b> · ${change(a.price / holding[1] - 1)} seit Kauf</p>` : ""}`);
+    <div class="price-head"><div class="price-big"><span data-live-price="${id}">${fmtNum(a.price, 2)} €</span> <small data-live-change="${id}">${change(a.dayChange)}</small> <small class="muted">heute</small></div>
+      <span class="spacer"></span>${rangeSelect()}</div>
+    ${lineChart({ series, h: 280, W: 1000, fmtY: fmtP, labels: timeLabels(n), tipX: (i) => dayLabel(i, n), fmtTip: fmtTipP })}
+    <div class="chart-foot">${a.vol > 0 ? toggle("Gleitende Durchschnitte (20 / 50 Tage)", view.sma, (v) => { view.sma = v; render(); }) : ""}<span class="spacer"></span>
+      ${holding ? `<span>Du besitzt <b>${fmtNum(holding[0], 4)}</b> Stück = <b>${fmtEur(holding[0] * a.price)}</b> · ${change(a.price / holding[1] - 1)} seit Kauf</span>` : ""}</div>
+    <div class="tiles six inner">
+      ${tile("52-Wochen-Hoch", fmtNum(hi52, hi52 >= 1000 ? 0 : 2) + " €")}
+      ${tile("52-Wochen-Tief", fmtNum(lo52, lo52 >= 1000 ? 0 : 2) + " €")}
+      ${tile("Abstand zum Hoch", fmtPct(a.price / hi52 - 1, 1), "", a.price / hi52 - 1 < -0.15 ? C.yellow : "")}
+      ${tile("Rendite 12 Monate", change(m.ret))}
+      ${tile("Größter Rückgang", fmtPct(m.mdd, 0), "in 12 Monaten", C.yellow)}
+      ${tile("Gestiegene Tage", fmtPct(m.upDays, 0))}
+    </div>`);
+
+  // Verteilung der Tagesrenditen (Histogramm)
+  const rets = dailyReturns(a.history);
+  const step = Math.max(0.0025, Math.ceil(stdev(rets) * 100 * 2) / 400);
+  const bins = new Array(11).fill(0);
+  for (const x of rets) bins[Math.max(0, Math.min(10, Math.round(x / step) + 5))]++;
+  const binLabels = bins.map((_, k) => (k === 0 ? "≤" : k === 10 ? "≥" : "") + fmtNum((k - 5) * step * 100, 1) + "%");
+  const histo = card("Wie stark schwankt der Kurs pro Tag?", a.vol > 0
+    ? bars(bins, binLabels, { colors: bins.map((_, k) => (k < 5 ? C.red : k > 5 ? C.green : C.gray)), fmt: (v) => String(v), h: 220, W: 760 }) +
+      `<div class="caption">Anzahl Tage je Tagesänderung in den letzten 12 Monaten. Je breiter die Verteilung, desto riskanter. Bester Tag: ${change(m.best)}, schlechtester: ${change(m.worst)}.</div>`
+    : `<p class="muted">Tagesgeld schwankt nicht.</p>`, { iconName: "simulator" });
 
   const match = card(`Passt das zu dir? <span class="lav">${fmtPct(total, 0)}</span>`, `
     <p><b>${verdict}</b> · Risikoklasse ${a.risk} (dein Profil ${p.risk}) · Risikopassung ${fmtPct(riskFit, 0)}</p>
@@ -1435,9 +1966,10 @@ function pageAsset(id) {
 
   const facts = card("Kennzahlen & Rechenweg", `
     ${row("Risikoklasse", `<b>${a.risk} von 7</b>`)}
-    ${row("Schwankung (Volatilität)", `<b>${fmtPct(a.vol, 0)}</b>`)}
+    ${row("Schwankung (Volatilität), Annahme / gemessen", `<b>${fmtPct(a.vol, 0)} / ${fmtPct(m.vol, 0)}</b>`)}
     ${row("Laufender Ertrag p. a.", `<b>${fmtPct(a.income)}</b>`)}
     ${row("Erwartete Rendite (Annahme)", `<b>${fmtPct(a.er)}</b>`)}
+    ${row("Sharpe-Quote (12 Monate)", `<b>${fmtNum(m.sharpe, 2)}</b>`)}
     <div class="calc"><b>Rechenweg mit 10.000 € Beispielbetrag</b>
       Ertrag p. a. = 10.000 × ${fmtPct(a.income)} = ${fmtEur(10000 * a.income)}
       Erwarteter Wert in 10 J. = 10.000 × (1 + ${fmtPct(a.er)})^10 = ${fmtEur(10000 * Math.pow(1 + a.er, 10))}
@@ -1457,6 +1989,8 @@ function pageAsset(id) {
     } catch (err) { toast(err.message, "warn"); }
   };
 
+  const related = currentNews().filter((it) => analyzeNews(it, st).affected.some((x) => x.id === id) || (it.title + " " + (it.summary || "")).toLowerCase().includes(a.name.split(" ")[0].toLowerCase())).slice(0, 4);
+
   const trade = card("Kaufen / Verkaufen (Demo-Depot)", `
     <p class="muted">Verfügbares Guthaben: <b>${fmtEur(st.data.cash, 2)}</b></p>
     <div class="input-row"><input id="trade-amount" class="input" value="500" inputmode="decimal"><span class="unit">€</span></div>
@@ -1468,15 +2002,129 @@ function pageAsset(id) {
     ${locked ? `<div class="lock">🔒 Erst verstehen, dann handeln: Schließe vorher den Kurs „Code verstehen“ ab.
       ${btn("Zum Kurs", () => { navigate("learn"); }, { secondary: true, small: true })}</div>` : ""}`, { iconName: "portfolio" });
 
-  return screen(a.name, `${a.symbol} · ${a.cls} · ${a.summary}`, "DEMODATEN", priceCard + `<div class="grid2">${match}${facts}</div>` + trade);
+  const newsCard = card("Passende Nachrichten", related.map((it) => newsItemHtml(it, { compact: true })).join("") || `<p class="muted">Gerade keine Meldungen zu ${esc(a.name)}.</p>`, { iconName: "news" });
+
+  return screen(a.name, `${a.symbol} · ${a.cls} · ${a.summary}`, "DEMODATEN", priceCard +
+    `<div class="grid2">${histo}${match}</div><div class="grid2">${facts}${trade}</div>` + newsCard);
 }
 
 // ---------------------------------------------------------------------
-// Mein Depot
+// Portfolio-Management
 // ---------------------------------------------------------------------
 PAGES.portfolio = () => {
   const total = st.total(), inv = st.invested();
-  const pl = total - st.data.cash - inv;
+  const pos = st.positions();
+  const pl = pos.reduce((s, x) => s + x.pl, 0);
+  const dayEur = pos.reduce((s, x) => s + x.dayEur, 0);
+  const income = pos.reduce((s, x) => s + x.income, 0) + st.data.cash * 0.02;
+  const histAll = st.history();
+  const m = riskMetrics(histAll);
+  const conc = concentration(pos.map((x) => x.weight).concat([st.data.cash / Math.max(total, 1)]));
+  const biggest = pos.slice().sort((a, b) => b.weight - a.weight)[0];
+
+  // ---- Positionen (sortierbare Tabelle)
+  const pf = view.pf;
+  const cols = [["name", "Anlage"], ["q", "Stück"], ["avg", "Ø Kauf"], ["price", "Kurs"], ["value", "Wert"], ["weight", "Anteil"], ["day", "Heute"], ["pl", "G/V €"], ["plPct", "G/V %"]];
+  const key = (x, k) => (k === "name" ? x.a.name : k === "price" ? x.a.price : x[k]);
+  const sorted = pos.slice().sort((a, b) => {
+    const va = key(a, pf.sort), vb = key(b, pf.sort);
+    return (typeof va === "string" ? va.localeCompare(vb) : va - vb) * pf.dir;
+  });
+  const head = cols.map(([k, label]) => `<th class="${k === "name" ? "" : "r"}"><button class="th ${pf.sort === k ? "on" : ""}" data-click="${on(() => {
+    if (pf.sort === k) pf.dir *= -1; else { pf.sort = k; pf.dir = k === "name" ? 1 : -1; }
+    render();
+  })}">${label}${pf.sort === k ? (pf.dir > 0 ? " ▲" : " ▼") : ""}</button></th>`).join("") + `<th class="r">30 Tage</th>`;
+  const body = sorted.map((x) => `<tr class="click" data-click="${on(() => push({ type: "asset", id: x.id }))}">
+      <td><i class="dot" style="background:${CLASS_COLORS[x.a.cls]}"></i> <b>${x.a.name}</b><small>${x.a.symbol} · ${x.a.cls}</small></td>
+      <td class="r">${fmtNum(x.q, x.q < 10 ? 4 : 2)}</td><td class="r">${fmtNum(x.avg)} €</td>
+      <td class="r" data-live-price="${x.id}">${fmtNum(x.a.price, x.a.price < 10 ? 3 : 2)} €</td>
+      <td class="r"><b>${fmtEur(x.value)}</b></td>
+      <td class="r"><div class="wbar"><div style="width:${(x.weight * 100).toFixed(1)}%"></div></div>${fmtPct(x.weight, 1)}</td>
+      <td class="r" data-live-change="${x.id}">${change(x.day)}</td>
+      <td class="r ${x.pl >= 0 ? "pos" : "neg"}">${x.pl >= 0 ? "+" : "−"}${fmtEur(Math.abs(x.pl))}</td>
+      <td class="r">${change(x.plPct)}</td>
+      <td class="r">${sparkline(x.a.history.slice(-30), x.a.history[364] >= x.a.history[334] ? C.green : C.red)}</td></tr>`).join("");
+  const foot = `<tr class="sum"><td><b>Summe Anlagen</b><small>+ Guthaben ${fmtEur(st.data.cash)}</small></td><td></td><td></td><td></td>
+    <td class="r"><b>${fmtEur(total - st.data.cash)}</b></td><td class="r">${fmtPct((total - st.data.cash) / Math.max(total, 1), 1)}</td>
+    <td class="r">${change(dayEur / Math.max(total - dayEur, 1))}</td><td class="r ${pl >= 0 ? "pos" : "neg"}">${pl >= 0 ? "+" : "−"}${fmtEur(Math.abs(pl))}</td>
+    <td class="r">${change(inv ? pl / inv : 0)}</td><td></td></tr>`;
+  const table = pos.length ? `<div class="table-wrap"><table class="ptable"><thead><tr>${head}</tr></thead><tbody>${body}</tbody><tfoot>${foot}</tfoot></table></div>`
+    : `<p class="muted">Noch keine Positionen. Tippe in der Übersicht auf ein Asset, um es zu kaufen.</p>`;
+
+  // ---- Risiko-Kennzahlen
+  const riskRows = [
+    ["Schwankung (Volatilität)", fmtPct(m.vol, 1), "So stark schwankt dein Depot typischerweise im Jahr."],
+    ["Sharpe-Quote", fmtNum(m.sharpe, 2), "Rendite über dem Tagesgeld (2 %) je Einheit Schwankung. Über 1 ist sehr gut."],
+    ["Sortino-Quote", fmtNum(m.sortino, 2), "Wie Sharpe, zählt aber nur die Schwankung nach unten."],
+    ["Größter Rückgang (12 Monate)", fmtPct(m.mdd, 1), "Der tiefste Fall vom bisherigen Höchststand."],
+    ["Value at Risk (95 %, 1 Monat)", "−" + fmtEur(m.var95m * total), "In 19 von 20 Monaten verlierst du voraussichtlich weniger als diesen Betrag."],
+    ["Effektive Anzahl Positionen", fmtNum(conc.effective, 1), "Wie viele gleich große Positionen dein Depot ‚wirklich‘ hat. Mehr = besser gestreut."],
+    ["Größte Position", biggest ? `${biggest.a.symbol} · ${fmtPct(biggest.weight, 0)}` : "–", biggest && biggest.weight > 0.3 ? "⚠ Über 30 % in einer Anlage ist ein Klumpenrisiko." : "Keine Anlage dominiert dein Depot."],
+  ].map(([l, v, d]) => `<div class="metric"><div class="row"><span>${l}</span><b class="right">${v}</b></div><div class="caption">${d}</div></div>`).join("");
+
+  // ---- Drawdown und Monatsrenditen
+  const n = RANGES[view.range];
+  const dd = drawdownSeries(histAll).slice(-n);
+  const ddChart = lineChart({ series: [{ name: "Abstand zum Hoch", values: dd, color: C.red, fill: 0.25, baseY: 0, width: 1.8 }], zero: true, h: 220, W: 760,
+    labels: timeLabels(n), fmtY: (v) => fmtPct(v, 0), tipX: (i) => dayLabel(i, n), fmtTip: (v) => fmtPct(v, 1) });
+  const mret = monthlyReturns(histAll);
+  const nowD = new Date();
+  const mLabels = mret.map((_, k) => new Date(nowD.getFullYear(), nowD.getMonth() - 11 + k, 1).toLocaleDateString("de-DE", { month: "short" }));
+  const mChart = bars(mret, mLabels, { colors: mret.map((v) => (v >= 0 ? C.green : C.red)), fmt: (v) => fmtPct(v, 1), h: 220, W: 760 });
+
+  // ---- Vermögen nach Anlageklassen (gestapelt)
+  const ch = st.classHistory();
+  const layers = ASSET_CLASSES.filter((c) => ch[c] && ch[c].some((v) => v > 0)).map((c) => ({ name: c, color: CLASS_COLORS[c], values: ch[c].slice(-n) }));
+  const stack = layers.length ? stackedArea(layers, { h: 260, W: 760, labels: timeLabels(n), tipX: (i) => dayLabel(i, n), fmtTip: (v) => fmtEur(v) }) : "";
+
+  // ---- Ist vs. Ziel und Rebalancing
+  const plan = st.rebalancePlan();
+  const rebalRows = plan.map((p) => {
+    const act = Math.abs(p.diff) < total * 0.01 ? `<span class="muted">passt</span>`
+      : p.diff > 0 ? `<span class="pos">+${fmtEur(p.diff)} kaufen</span>` : `<span class="neg">−${fmtEur(-p.diff)} verkaufen</span>`;
+    return `<div class="rebal"><div class="row"><span><i class="dot" style="background:${CLASS_COLORS[p.cls]}"></i> ${p.cls}</span><span class="right">${fmtPct(p.nowPct, 0)} → <b>${fmtPct(p.goalPct, 0)}</b> · ${act}</span></div>
+      <div class="dual"><div class="now" style="width:${(p.nowPct * 100).toFixed(1)}%;background:${CLASS_COLORS[p.cls]}"></div><div class="goalmark" style="left:${(p.goalPct * 100).toFixed(1)}%"></div></div></div>`;
+  }).join("");
+  const drift = plan.reduce((s, p) => s + Math.abs(p.nowPct - p.goalPct), 0) / 2;
+  const doRebalance = async () => {
+    if (!(await confirmSheet("Rebalancing ausführen", "Das Demo-Depot wird auf deine Zielaufteilung zurückgesetzt: erst wird verkauft, was zu viel ist, dann gekauft, was fehlt. Fortfahren?", "Ausführen"))) return;
+    const log = st.rebalance();
+    console.log("Rebalancing (Demo): " + (log.join(" | ") || "nichts zu tun"));
+    render();
+    openSheet(() => `<h2>Rebalancing erledigt</h2><div class="sheet-text">${log.map((l) => `<div class="check">• ${esc(l)}</div>`).join("") || "Alles war schon im Ziel."}</div>
+      <div class="btn-row end">${btn("Fertig", closeSheet)}</div>`);
+  };
+
+  // ---- Korrelation
+  const ids = pos.map((x) => x.id).filter((id) => st.assets[id].vol > 0);
+  const rets = Object.fromEntries(ids.map((id) => [id, dailyReturns(st.assets[id].history)]));
+  const corr = ids.length >= 2 ? `<div class="corr" style="grid-template-columns:70px repeat(${ids.length}, 1fr)"><span></span>${ids.map((id) => `<span class="corr-h">${st.assets[id].symbol}</span>`).join("")}
+    ${ids.map((a) => `<span class="corr-h left">${st.assets[a].symbol}</span>${ids.map((b) => {
+      const c0 = a === b ? 1 : pearson(rets[a], rets[b]);
+      const c = Math.abs(c0) < 0.005 ? 0 : c0;
+      const col = c >= 0 ? `rgba(140, 94, 245, ${(0.12 + 0.75 * c).toFixed(2)})` : `rgba(61, 220, 151, ${(0.12 + 0.75 * -c).toFixed(2)})`;
+      return `<span class="corr-c" style="background:${col}" title="${st.assets[a].name} ↔ ${st.assets[b].name}">${fmtNum(c, 2)}</span>`;
+    }).join("")}`).join("")}</div>` : `<p class="muted">Mindestens zwei schwankende Positionen nötig.</p>`;
+
+  // ---- Ertrag je Position
+  const incPos = pos.filter((x) => x.income > 0).sort((a, b) => b.income - a.income);
+  const incChart = incPos.length ? bars(incPos.map((x) => x.income / 12), incPos.map((x) => x.a.symbol), { colors: incPos.map((x) => CLASS_COLORS[x.a.cls]), fmt: (v) => fmtEur(v), h: 210, W: 760 }) : `<p class="muted">Keine Erträge.</p>`;
+
+  // ---- Sparpläne
+  const plans = st.data.plans.map((pl, i) => `<div class="row plan"><span><i class="dot" style="background:${CLASS_COLORS[st.assets[pl.id].cls]}"></i> ${st.assets[pl.id].name}</span>
+    <span class="right"><input class="input mini" value="${pl.amount}" inputmode="decimal" data-change="${on((el) => { pl.amount = Math.max(1, parseAmount(el.value)); st.save(); render(); })}"> € / Monat
+    ${btn("✕", () => { st.data.plans.splice(i, 1); st.save(); render(); }, { secondary: true, small: true, cls: "round" })}</span></div>`).join("") || `<p class="muted">Noch kein Sparplan.</p>`;
+  const planSum = st.data.plans.reduce((s, x) => s + x.amount, 0);
+  const planChoices = Object.values(st.assets).filter((a) => a.id !== "cash" && !st.data.plans.some((x) => x.id === a.id));
+
+  // ---- Umsätze
+  const txKinds = ["Alle", "Kauf", "Verkauf", "Einzahlung", "Auszahlung"];
+  const txList = st.data.transactions.filter((t) => pf.tx === "Alle" || t.kind === pf.tx).slice(0, 14).map((t) => {
+    const plus = t.kind === "Einzahlung" || t.kind === "Verkauf";
+    return row(`<span class="caption">${t.date}</span> &nbsp; ${t.kind}${t.asset ? " · " + esc(t.asset) : ""}`,
+      `<b class="${plus ? "pos" : ""}">${plus ? "+" : "−"}${fmtEur(t.amount, 2)}</b>`);
+  }).join("") || `<p class="muted">Keine Umsätze in dieser Auswahl.</p>`;
+
   const move = (kind) => {
     const v = parseAmount($("cash-amount").value);
     if (kind === "in") st.deposit(v); else st.withdraw(v);
@@ -1484,51 +2132,95 @@ PAGES.portfolio = () => {
     toast(kind === "in" ? "Eingezahlt (Demo)." : "Ausgezahlt (Demo).");
     render();
   };
-  const holdings = Object.entries(st.data.holdings).map(([id, [q, p]]) => {
-    const a = st.assets[id];
-    return `<button class="list-row" data-click="${on(() => push({ type: "asset", id }))}">
-      <i class="dot" style="background:${CLASS_COLORS[a.cls]}"></i>
-      <span class="grow"><b>${a.name}</b><small>${fmtNum(q, q < 10 ? 4 : 2)} Stück · Ø ${fmtNum(p)} €</small></span>
-      <span class="num">${fmtEur(q * a.price)}</span><span class="num chg">${change(a.price / p - 1)}</span><span class="chev">›</span></button>`;
-  }).join("") || `<p class="muted">Noch keine Positionen. Tippe in der Übersicht auf ein Asset, um es zu kaufen.</p>`;
-
-  const tx = st.data.transactions.slice(0, 10).map((t) => {
-    const plus = t.kind === "Einzahlung" || t.kind === "Verkauf";
-    return row(`<span class="caption">${t.date}</span> &nbsp; ${t.kind}${t.asset ? " · " + esc(t.asset) : ""}`,
-      `<b class="${plus ? "pos" : ""}">${plus ? "+" : "−"}${fmtEur(t.amount, 2)}</b>`);
-  }).join("");
-
   const reset = async () => {
     if (await confirmSheet("Zurücksetzen", "Demo-Depot auf den Anfangszustand zurücksetzen?", "Zurücksetzen")) {
       const fresh = defaultState();
-      for (const k of ["cash", "holdings", "transactions"]) st.data[k] = fresh[k];
+      for (const k of ["cash", "holdings", "transactions", "plans", "targets"]) st.data[k] = fresh[k];
       st.save();
       render();
     }
   };
-
   const steps = [["Partnerbank anbinden", "Depot und Konto bei einer Bank mit BaFin-Erlaubnis."],
     ["Identität prüfen (KYC)", "Gesetzlich vorgeschrieben: Ausweis- und Geldwäscheprüfung."],
-    ["Angemessenheit prüfen", "Kenntnisse abfragen (MiFID II) – die Lernmodule helfen."],
+    ["Angemessenheit prüfen", "Kenntnisse abfragen (MiFID II) – die Lernmodule und das Anlegerprofil helfen."],
     ["Kosten offenlegen", "Alle Gebühren vor jedem Kauf anzeigen."]]
     .map(([t, d], i) => `<div class="step"><span>${i + 1}</span><div><b>${t}</b><div class="caption">${d}</div></div></div>`).join("");
 
-  return screen("Mein Depot", "Demo-Depot (kein echtes Geld)", "ECHTGELD", `
-    <div class="banner warn">⚠ <div><b>Demo-Depot.</b> In dieser Version wird kein echtes Geld bewegt. Echte Einzahlungen laufen später ausschließlich über eine lizenzierte Partnerbank mit BaFin-Erlaubnis – dein Geld liegt dann dort, nicht bei uns.</div></div>
-    <div class="tiles">
+  return screen("Portfolio-Management", "Positionen, Risiko, Zielaufteilung und Sparpläne – alles an einem Ort.", "DEMODATEN", `
+    <div class="banner warn">⚠ <div><b>Demo-Depot.</b> Es wird kein echtes Geld bewegt. Echte Einzahlungen laufen später nur über eine lizenzierte Partnerbank mit BaFin-Erlaubnis.</div></div>
+    <div class="tiles six">
       ${tile("Gesamtwert", `<span data-live="total">${fmtEur(total)}</span>`)}
-      ${tile("Verfügbares Guthaben", fmtEur(st.data.cash), "sofort investierbar")}
+      ${tile("Verfügbares Guthaben", fmtEur(st.data.cash), fmtPct(st.data.cash / Math.max(total, 1), 0) + " des Depots")}
       ${tile("Investiert (Kaufwert)", fmtEur(inv))}
-      ${tile("Gewinn / Verlust", fmtEur(pl), change(inv ? pl / inv : 0))}
+      ${tile("Gewinn / Verlust", `<span class="${pl >= 0 ? "pos" : "neg"}">${pl >= 0 ? "+" : "−"}${fmtEur(Math.abs(pl))}</span>`, change(inv ? pl / inv : 0))}
+      ${tile("Heute", `<span class="${dayEur >= 0 ? "pos" : "neg"}">${dayEur >= 0 ? "+" : "−"}${fmtEur(Math.abs(dayEur))}</span>`)}
+      ${tile("Erträge pro Jahr", fmtEur(income), fmtEur(income / 12) + " pro Monat")}
     </div>
-    ${card("Ein- und Auszahlen", `<div class="input-row"><input id="cash-amount" class="input" value="250" inputmode="decimal"><span class="unit">€</span>
-      ${btn("Einzahlen", () => move("in"))}${btn("Auszahlen", () => move("out"), { secondary: true })}</div>`, { iconName: "portfolio" })}
-    ${card(`Positionen (${Object.keys(st.data.holdings).length} Anlagen)`, `<div class="list">${holdings}</div>`, { iconName: "simulator", trailing: "Tippen für Details" })}
+    ${card(`Positionen (${pos.length} Anlagen)`, table, { iconName: "portfolio", trailing: "Spaltenkopf = sortieren · Zeile = Details" })}
+    <div class="grid2 wide-left">
+      ${card("Wertentwicklung", performanceChart(histAll, { h: 260, W: 760 }), { iconName: "simulator", trailing: rangeSelect() })}
+      ${card("Risiko-Kennzahlen", riskRows, { iconName: "info" })}
+    </div>
     <div class="grid2">
-      ${card("Umsätze", tx, { iconName: "learn" })}
-      ${card("So wird aus dem Demo-Depot ein echtes Depot", steps + btn("Demo-Depot zurücksetzen", reset, { secondary: true, small: true }), { iconName: "goals" })}
-    </div>`);
+      ${card("Rückgang vom Höchststand (Drawdown)", ddChart + `<div class="caption">Zeigt, wie tief dein Depot unter seinem bisherigen Hoch lag. Wichtig für die Frage: Hältst du das aus?</div>`, { iconName: "simulator" })}
+      ${card("Monatsrenditen (12 Monate)", mChart + `<div class="caption">${mret.filter((v) => v > 0).length} von 12 Monaten im Plus. Einzelne Minus-Monate sind völlig normal.</div>`, { iconName: "simulator" })}
+    </div>
+    <div class="grid2">
+      ${card("Vermögen nach Anlageklassen", stack + `<div class="caption">Gestapelt: Jede Farbe ist eine Anlageklasse, oben die Summe. Fahre mit der Maus über das Diagramm.</div>`, { iconName: "portfolio" })}
+      ${card("Ist vs. Ziel · Rebalancing", `<div class="caption">Abweichung vom Ziel: <b>${fmtPct(drift, 1)}</b> ${drift > 0.05 ? "– Rebalancing lohnt sich." : "– alles im Rahmen."} Strich = Ziel.</div>${rebalRows}
+        <div class="btn-row">${btn("Zielaufteilung anpassen", editTargets, { secondary: true, small: true })}${btn("Rebalancing ausführen (Demo)", doRebalance, { small: true, disabled: drift < 0.01 })}</div>
+        ${hint("Rebalancing bringt dein Depot zurück zur Zielaufteilung: Was gestiegen ist, wird teilweise verkauft, was gefallen ist, wird nachgekauft. So bleibt dein Risiko gleich – und du kaufst automatisch eher günstig und verkaufst eher teuer.", "Warum Rebalancing?")}`, { iconName: "goals" })}
+    </div>
+    <div class="grid2">
+      ${card("Wie unabhängig sind deine Positionen? (Korrelation)", corr + `<div class="caption">1 = bewegen sich gleich, 0 = unabhängig, negativ = gegenläufig. Lila = wenig Streuungseffekt, Grün = gute Ergänzung. Berechnet aus den Tageskursen der letzten 12 Monate.</div>`, { iconName: "info" })}
+      ${card("Erträge pro Monat je Position", incChart + `<div class="caption">Dividenden, Mieten und Zinsen (Annahme). Gesamt: <b>${fmtEur(income / 12)}</b> pro Monat.</div>`, { iconName: "portfolio" })}
+    </div>
+    <div class="grid2">
+      ${card(`Sparpläne · ${fmtEur(planSum)} pro Monat`, plans + `
+        <div class="input-row" style="margin-top:10px"><select class="input" id="plan-add">${planChoices.map((a) => `<option value="${a.id}">${a.name}</option>`).join("")}</select>
+        <input class="input mini" id="plan-amt" value="50" inputmode="decimal"><span class="unit">€</span>
+        ${btn("Hinzufügen", () => { const id = $("plan-add").value; if (id) { st.data.plans.push({ id, amount: Math.max(1, parseAmount($("plan-amt").value)) }); st.save(); render(); } }, { secondary: true })}</div>
+        <div class="btn-row">${btn("Einen Monat ausführen (Demo)", () => { const log = st.runPlans(); console.log("Sparpläne: " + log.join(" | ")); toast(log.join(" · ") || "Kein Sparplan."); render(); }, { small: true, disabled: !st.data.plans.length })}</div>
+        <div class="caption">In 10 Jahren eingezahlt: ${fmtEur(planSum * 120)} · bei 5 % p. a. voraussichtlich ${fmtEur(futureValue(0, planSum, 10, 0.05))}.</div>`, { iconName: "goals" })}
+      ${card("Ein- und Auszahlen", `<div class="input-row"><input id="cash-amount" class="input" value="250" inputmode="decimal"><span class="unit">€</span>
+        ${btn("Einzahlen", () => move("in"))}${btn("Auszahlen", () => move("out"), { secondary: true })}</div>
+        <div class="console-label">So wird aus dem Demo-Depot ein echtes Depot</div>${steps}
+        ${btn("Demo-Depot zurücksetzen", reset, { secondary: true, small: true })}`, { iconName: "portfolio" })}
+    </div>
+    ${card("Umsätze", `<div class="btn-row" style="margin:0 0 10px">${segmented(txKinds, pf.tx, (k) => { pf.tx = k; render(); })}<span class="spacer"></span>${btn("Als CSV exportieren", exportCsv, { secondary: true, small: true })}</div>${txList}`, { iconName: "learn" })}`);
 };
+
+function editTargets() {
+  const draft = { ...st.targets() };
+  const sum = () => ASSET_CLASSES.reduce((s, c) => s + (draft[c] || 0), 0);
+  const show = () => { const el = $("tsum"); if (el) { el.textContent = fmtPct(sum(), 0); el.className = Math.abs(sum() - 1) < 0.005 ? "pos" : "warn-text"; } };
+  openSheet(() => `<h2>Zielaufteilung</h2><p class="sheet-text">Wie viel Prozent soll jede Anlageklasse haben? Summe: <b id="tsum">${fmtPct(sum(), 0)}</b> (wird beim Sichern auf 100 % umgerechnet)</p>
+    ${ASSET_CLASSES.map((c) => slider(`<i class="dot" style="background:${CLASS_COLORS[c]}"></i> ${c}`, Math.round((draft[c] || 0) * 100), 0, 80, 1, (v) => { draft[c] = v / 100; show(); }, (v) => v + " %")).join("")}
+    <div class="btn-row end">${btn("Vorschlag aus Risikoprofil", () => { st.data.targets = null; st.save(); closeSheet(); render(); toast("Zielaufteilung passend zu Risiko " + st.profile.risk + "/7"); }, { secondary: true })}
+    ${btn("Abbrechen", closeSheet, { secondary: true })}${btn("Sichern", () => {
+      const s = sum();
+      if (s <= 0) throw new Error("Bitte mindestens eine Klasse über 0 % setzen.");
+      st.data.targets = Object.fromEntries(ASSET_CLASSES.filter((c) => draft[c] > 0).map((c) => [c, draft[c] / s]));
+      st.save();
+      closeSheet();
+      render();
+      console.log("Zielaufteilung gespeichert: " + Object.entries(st.data.targets).map(([c, v]) => `${c} ${fmtPct(v, 0)}`).join(", "));
+    })}</div>`);
+}
+
+function exportCsv() {
+  const rows = [["Datum", "Art", "Anlage", "Betrag (EUR)"]].concat(st.data.transactions.map((t) => [t.date, t.kind, t.asset, fmtNum(t.amount, 2)]));
+  const text = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(";")).join("\r\n");
+  const url = URL.createObjectURL(new Blob(["﻿" + text], { type: "text/csv;charset=utf-8" }));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "corporate-state-umsaetze.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+  console.log(`Umsätze exportiert (${st.data.transactions.length} Zeilen).`);
+}
 
 // ---------------------------------------------------------------------
 // Ziele & Strategie
@@ -1659,8 +2351,9 @@ function runSimulation() {
   const step = Math.max(1, Math.round(rows.length / 8));
   const thisYear = new Date().getFullYear();
   chartEl.innerHTML = lineChart({
-    series: [{ values: rows.map((r) => r.p50), color: C.blue, width: 3 }, { values: rows.map((r) => r.invested), color: C.gray, dashed: true }],
-    band: [rows.map((r) => r.p10), rows.map((r) => r.p90)], W: 900,
+    series: [{ name: "Mittleres Szenario", values: rows.map((r) => r.p50), color: C.blue, width: 3 }, { name: "Eingezahlt", values: rows.map((r) => r.invested), color: C.gray, dashed: true },
+      { name: "Gutes Szenario", values: rows.map((r) => r.p90), color: C.lavender, noLine: true }, { name: "Schlechtes Szenario", values: rows.map((r) => r.p10), color: C.purple, noLine: true }],
+    band: [rows.map((r) => r.p10), rows.map((r) => r.p90)], W: 1000, tipX: (i) => `Jahr ${thisYear + i}`, fmtTip: (v) => fmtEur(v),
     labels: rows.filter((_, i) => i % step === 0).map((r) => [r.year, String(thisYear + r.year)]),
     h: 280,
   });
@@ -2178,6 +2871,315 @@ PAGES.assistant = () => {
 };
 
 // ---------------------------------------------------------------------
+// Nachrichten (echte Meldungen aus kostenlosen Quellen)
+// ---------------------------------------------------------------------
+function demoNews() {
+  return NEWS.map(([title, hours, , meaning]) => ({
+    title, summary: meaning, link: "", source: "Demo", region: "DE", lang: "de",
+    date: new Date(Date.now() - hours * 3600000).toISOString(),
+  }));
+}
+function currentNews() { return newsState.items.length ? newsState.items : demoNews(); }
+
+async function loadNewsData(force = false) {
+  if (!Speicher.nachrichten) {   // im normalen Browser: kein Hauptprozess → Demo
+    newsState.live = false;
+    newsState.error = "Nur in der Electron-App verfügbar – hier werden Demo-Nachrichten gezeigt.";
+    return;
+  }
+  if (newsState.loading) return;
+  newsState.loading = true;
+  if (view.section === "news") render();
+  try {
+    const res = await Speicher.nachrichten({ force, finnhubKey: st.data.newsKey || "" });
+    newsState.sources = res.sources || [];
+    newsState.fetchedAt = res.fetchedAt;
+    if (res.items && res.items.length) {
+      newsState.items = res.items;
+      newsState.live = true;
+      newsState.error = "";
+    } else {
+      newsState.live = false;
+      newsState.error = "Keine Quelle erreichbar (offline?). Es werden Demo-Nachrichten gezeigt.";
+    }
+  } catch (err) {
+    newsState.error = "Nachrichten konnten nicht geladen werden: " + err.message;
+  } finally {
+    newsState.loading = false;
+  }
+  const typing = document.activeElement && /INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if (!typing && !view.stack.length && ["news", "dashboard"].includes(view.section)) render();
+}
+
+function timeAgo(iso) {
+  const min = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  if (min < 60) return `vor ${min} Min.`;
+  if (min < 48 * 60) return `vor ${Math.round(min / 60)} Std.`;
+  return `vor ${Math.round(min / 1440)} Tagen`;
+}
+
+function newsItemHtml(it, { compact = false } = {}) {
+  const an = analyzeNews(it, st);
+  const col = { "+": C.green, "-": C.red, "=": C.lavender }[an.sentiment];
+  const flag = it.region === "DE" ? "🇩🇪" : "🌍";
+  const title = it.link ? `<a href="${esc(it.link)}" target="_blank" rel="noopener noreferrer">${esc(it.title)}</a>` : esc(it.title);
+  const affected = an.affected.length
+    ? `<div class="affects">Betrifft <b>${fmtPct(an.exposure, 0)}</b> deines Depots: ${an.affected.slice(0, 4).map((x) => `<span class="pill">${esc(x.name)}</span>`).join("")}</div>` : "";
+  if (compact) {
+    return `<div class="news"><i style="background:${col}"></i><div><b>${title}</b> <span class="caption">· ${esc(it.source)} · ${timeAgo(it.date)}</span>
+      ${an.affected.length ? `<div class="caption">Betrifft ${fmtPct(an.exposure, 0)} deines Depots</div>` : ""}</div></div>`;
+  }
+  return `<article class="news-card">
+    <div class="news-meta"><i style="background:${col}"></i>${flag} <b>${esc(it.source)}</b> · ${timeAgo(it.date)}${it.lang === "en" ? ` <span class="pill en">EN</span>` : ""}
+      <span class="spacer"></span>${an.topics.slice(0, 3).map((t) => `<button class="pill topic" data-click="${on(() => { view.news.topic = t.key; render(); })}">${t.label}</button>`).join("")}</div>
+    <h3 class="news-title">${title}</h3>
+    ${it.summary ? `<p class="news-sum">${esc(it.summary)}</p>` : ""}
+    <p class="news-mean"><span class="lav">Was bedeutet das für mich?</span> ${esc(an.meaning)}</p>
+    ${affected}
+  </article>`;
+}
+
+function filteredNews() {
+  const f = view.news;
+  const q = f.q.trim().toLowerCase();
+  return currentNews().filter((it) => {
+    if (f.region === "Deutschland" && it.region !== "DE") return false;
+    if (f.region === "Weltweit" && it.region !== "WELT") return false;
+    const an = (f.region === "Mein Depot" || f.topic) ? analyzeNews(it, st) : null;
+    if (f.region === "Mein Depot" && !an.affected.some((x) => x.id !== "cash")) return false;
+    if (f.topic && !an.topics.some((t) => t.key === f.topic)) return false;
+    if (q && !(it.title + " " + (it.summary || "") + " " + it.source).toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+function newsListHtml() {
+  const list = filteredNews();
+  const shown = list.slice(0, view.news.limit);
+  return (shown.map((it) => newsItemHtml(it)).join("") || `<p class="muted">Keine Meldungen für diese Auswahl.</p>`) +
+    (list.length > shown.length ? `<div class="btn-row center">${btn(`Weitere ${Math.min(30, list.length - shown.length)} laden`, () => { view.news.limit += 30; render(); }, { secondary: true })}</div>` : "");
+}
+
+PAGES.news = () => {
+  const items = currentNews();
+  const analyzed = items.map((it) => ({ it, an: analyzeNews(it, st) }));
+  const cnt = { "+": 0, "-": 0, "=": 0 };
+  analyzed.forEach(({ an }) => cnt[an.sentiment]++);
+  const tot = Math.max(items.length, 1);
+  const mood = (cnt["+"] - cnt["-"]) / tot;
+  const moodText = mood > 0.12 ? "eher positiv" : mood < -0.12 ? "eher negativ" : "gemischt";
+
+  const topicCount = NEWS_TOPICS.map((t) => [t, analyzed.filter(({ an }) => an.topics.includes(t)).length]).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]);
+  const maxT = Math.max(1, ...topicCount.map(([, c]) => c));
+  const topicsHtml = topicCount.map(([t, c]) => `<button class="topic-row ${view.news.topic === t.key ? "on" : ""}" data-click="${on(() => { view.news.topic = view.news.topic === t.key ? "" : t.key; render(); })}">
+    <span>${t.label}</span><div class="tbar"><div style="width:${(c / maxT * 100).toFixed(0)}%"></div></div><b>${c}</b></button>`).join("") || `<p class="muted">Keine Themen erkannt.</p>`;
+
+  const mine = st.positions().map((x) => [x, analyzed.filter(({ an }) => an.affected.some((y) => y.id === x.id)).length])
+    .filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]).slice(0, 7)
+    .map(([x, c]) => row(`<i class="dot" style="background:${CLASS_COLORS[x.a.cls]}"></i> ${x.a.name}`, `<b>${c}</b> Meldungen`)).join("") || `<p class="muted">Keine Meldungen zu deinen Positionen.</p>`;
+
+  const src = newsState.sources.length
+    ? newsState.sources.map((s) => row(`${s.region === "DE" ? "🇩🇪" : "🌍"} ${esc(s.name)}`, s.ok ? `<span class="pos">✓ ${s.count}</span>` : `<span class="neg" title="${esc(s.error)}">✗ nicht erreichbar</span>`)).join("")
+    : `<p class="muted">${Speicher.nachrichten ? "Noch nicht geladen." : "Im Browser nicht verfügbar."}</p>`;
+
+  const status = newsState.loading ? "Lädt …" : newsState.live
+    ? `<span class="live-pill">LIVE</span> ${items.length} Meldungen · aktualisiert ${new Date(newsState.fetchedAt).toLocaleTimeString("de-DE", { hour: "2-digit", minute: "2-digit" })} Uhr`
+    : `<span class="badge-demo">DEMO</span> ${esc(newsState.error || "Demo-Nachrichten")}`;
+  const topicName = view.news.topic ? (NEWS_TOPICS.find((t) => t.key === view.news.topic) || {}).label : "";
+
+  return screen("Nachrichten", "Kapitalmarkt Deutschland und weltweit – mit Erklärung, was es für dein Depot bedeutet.", newsState.live ? "LIVE" : "DEMODATEN", `
+    <div class="grid-main">
+      <div>
+        <div class="toolbar card">
+          ${segmented(["Alle", "Deutschland", "Weltweit", "Mein Depot"], view.news.region, (r) => { view.news.region = r; view.news.limit = 30; render(); })}
+          <input class="input search" id="news-q" placeholder="Suchen: z. B. DAX, Gold, EZB …" value="${esc(view.news.q)}" data-input="${on((el) => { view.news.q = el.value; $("news-list").innerHTML = newsListHtml(); })}">
+          ${btn(`${icon("refresh")} Aktualisieren`, () => loadNewsData(true), { secondary: true, small: true, disabled: newsState.loading })}
+          <div class="news-status">${status}${topicName ? ` · Thema: <b>${esc(topicName)}</b> ${btn("✕", () => { view.news.topic = ""; render(); }, { secondary: true, small: true, cls: "round" })}` : ""}</div>
+        </div>
+        <div id="news-list">${newsListHtml()}</div>
+      </div>
+      <div class="rail">
+        ${card("Stimmung in den Schlagzeilen", `<div class="mood"><div class="mood-bar"><div class="g" style="width:${(cnt["+"] / tot * 100).toFixed(0)}%"></div><div class="n" style="width:${(cnt["="] / tot * 100).toFixed(0)}%"></div><div class="r" style="width:${(cnt["-"] / tot * 100).toFixed(0)}%"></div></div>
+          <div class="row caption"><span class="pos">▲ ${cnt["+"]} positiv</span><span>● ${cnt["="]} neutral</span><span class="neg">▼ ${cnt["-"]} negativ</span></div>
+          <p>Gesamtbild: <b>${moodText}</b></p></div>
+          ${hint("Wir zählen typische Wörter wie „steigt“, „Rekord“ oder „Krise“, „fällt“. Das ist eine grobe Stimmungsanzeige, keine Prognose – Schlagzeilen übertreiben gern.", "Wie wird das berechnet?")}`, { iconName: "simulator" })}
+        ${card("Themen-Radar", topicsHtml + `<div class="caption">Tippen filtert die Liste.</div>`, { iconName: "news" })}
+        ${card("Dein Depot in den Nachrichten", mine, { iconName: "portfolio" })}
+        ${card("Clever mit Nachrichten umgehen", `<div class="check">⏳ <b>24-Stunden-Regel:</b> Nie direkt nach einer Schlagzeile handeln.</div>
+          <div class="check">🧭 Frag dich: Ändert das meinen Plan für die nächsten 10 Jahre?</div>
+          <div class="check">📉 Schlechte Nachrichten verkaufen sich besser – Medien betonen Risiken.</div>
+          ${btn("Mein Anlegerprofil prüfen", () => navigate("profile"), { secondary: true, small: true })}`, { iconName: "profile" })}
+        ${card("Quellen", src + `<div class="caption">Kostenlos und ohne Anmeldung. Mehr Weltnachrichten: kostenlosen Finnhub-Schlüssel in den Einstellungen eintragen.</div>`, { iconName: "info" })}
+      </div>
+    </div>`);
+};
+
+// ---------------------------------------------------------------------
+// Anlegerprofil: Psychologie, Denkfallen, Verhalten
+// ---------------------------------------------------------------------
+const RULE_FOR_BIAS = {
+  loss: "Ich bewerte mein Depot nur im Jahresvergleich, nicht täglich.",
+  panic: "Fällt mein Depot um 20 %, verkaufe ich nichts, sondern lese meinen Krisenplan.",
+  myopic: "Ich schaue höchstens einmal pro Woche ins Depot.",
+  present: "Mein Sparplan läuft automatisch am Monatsanfang.",
+  fomo: "Vor jedem Kauf eines Trend-Themas warte ich 24 Stunden.",
+  overconf: "Jede Einzelidee muss sich gegen den Welt-ETF beweisen.",
+  dispo: "Ich verkaufe nach Aussichten – nicht nach Gewinn oder Verlust.",
+  anchor: "Mein Kaufkurs ist kein Argument für Kauf oder Verkauf.",
+  mental: "Sonderzahlungen behandle ich wie Gehalt – nach Plan.",
+  home: "Höchstens 20 % meines Aktiengelds in einem einzelnen Land.",
+};
+const SHORT_DIM = { risk: "Risiko", calm: "Gelassenheit", emo: "Stabilität", patience: "Geduld", indep: "Unabhängigkeit", calib: "Selbstbild", disc: "Disziplin", know: "Wissen" };
+
+function nextOpenQuestion(answers, from = 0) {
+  for (let k = 0; k < PSYCH_QUESTIONS.length; k++) {
+    const i = (from + k) % PSYCH_QUESTIONS.length;
+    if (answers[PSYCH_QUESTIONS[i][0]] === undefined) return i;
+  }
+  return -1;
+}
+
+function quizHtml(ps, res) {
+  const i = view.psychIdx;
+  const [id, dim, text, why, opts] = PSYCH_QUESTIONS[i];
+  const chosen = ps.answers[id];
+  const answer = (k) => {
+    ps.answers[id] = k;
+    const next = nextOpenQuestion(ps.answers, i + 1);
+    if (next < 0) {
+      view.psychQuiz = false;
+      ps.doneAt = todayIso();
+      const r = psychResult(ps.answers);
+      console.log(`Anlegerprofil fertig: ${INVESTOR_TYPES[r.type].name}, gemessenes Risiko ${r.measuredRisk}/7, Denkfallen: ${r.biases.map((b) => b.name).join(", ") || "keine"}`);
+      toast("Auswertung fertig!");
+    } else view.psychIdx = next;
+    st.save();
+    render({ top: next < 0 });
+  };
+  return card(null, `
+    <div class="quiz-top"><span class="pill">${PSYCH_DIMS[dim].name}</span><span class="spacer"></span><span class="caption">Frage ${i + 1} von ${PSYCH_QUESTIONS.length} · ${res.answered} beantwortet</span></div>
+    ${progress(res.answered / res.total)}
+    <h2 class="quiz-q">${esc(text)}</h2>
+    <div class="opts">${opts.map(([t], k) => `<button class="opt ${chosen === k ? "on" : ""}" data-click="${on(() => answer(k))}"><span class="opt-k">${String.fromCharCode(65 + k)}</span>${esc(t)}</button>`).join("")}</div>
+    ${hint(why, "Warum diese Frage?")}
+    <div class="btn-row">${btn("← Zurück", () => { view.psychIdx = (i - 1 + PSYCH_QUESTIONS.length) % PSYCH_QUESTIONS.length; render(); }, { secondary: true, small: true })}
+      ${btn("Überspringen", () => { view.psychIdx = (i + 1) % PSYCH_QUESTIONS.length; render(); }, { secondary: true, small: true })}
+      <span class="spacer"></span>${res.answered >= 8 ? btn("Zur Auswertung", () => { view.psychQuiz = false; render(); }, { small: true }) : ""}</div>`, { cls: "quiz" });
+}
+
+PAGES.profile = () => {
+  const p = st.profile;
+  const ps = st.data.psych;
+  const res = psychResult(ps.answers);
+  if (view.psychQuiz && nextOpenQuestion(ps.answers) < 0 && ps.answers[PSYCH_QUESTIONS[view.psychIdx][0]] === undefined) view.psychQuiz = false;
+
+  const start = () => { view.psychQuiz = true; view.psychIdx = Math.max(0, nextOpenQuestion(ps.answers)); render({ top: true }); };
+  const restart = async () => {
+    if (!(await confirmSheet("Neu starten", "Alle Antworten löschen und den Fragebogen neu beginnen?", "Neu starten"))) return;
+    ps.answers = {}; ps.doneAt = ""; st.save(); start();
+  };
+
+  const stamm = card("Stammdaten", `${row("Name", `<b>${esc(p.name) || "–"}</b>`)}${row("Alter", `<b>${p.age}</b>`)}${row("Risiko (Selbsteinschätzung)", `<b>${p.risk} / 7</b>`)}
+    ${row("Werte", `<b>${p.values.join(", ") || "–"}</b>`)}${btn("Stammdaten bearbeiten", openOnboarding, { secondary: true, small: true })}`, { iconName: "settings" });
+
+  if (view.psychQuiz) {
+    return screen("Anlegerprofil", "Psychologie-Check: 20 kurze Fragen, ehrlich beantworten – es gibt kein Richtig oder Falsch.", null,
+      `<div class="grid-main"><div>${quizHtml(ps, res)}</div><div class="rail">${card("Was wir messen", Object.values(PSYCH_DIMS).map((d) => `<div class="metric"><b>${d.name}</b><div class="caption">${d.text}</div></div>`).join(""), { iconName: "profile" })}</div></div>`);
+  }
+
+  if (res.answered < 6) {
+    return screen("Anlegerprofil", "Wie tickst du beim Geld? Dein Verhalten entscheidet mehr über deinen Erfolg als die Wahl der Aktie.", null, `
+      <div class="grid2 wide-left">
+        ${card("Psychologie-Check starten", `<div class="intro-psy"><div class="big-emoji">🧠</div><div>
+          <p>In 20 kurzen Szenarien findest du heraus, wie du auf Risiko, Verluste, Hype und Zeit reagierst. Danach bekommst du:</p>
+          <div class="check">📊 dein Profil in 8 Dimensionen (Netzdiagramm)</div><div class="check">🧭 deinen Anlegertyp mit Stärken und Gefahren</div>
+          <div class="check">⚠️ deine persönlichen Denkfallen – mit Gegenmittel</div><div class="check">🛡️ einen Krisenplan und eigene Anlageregeln</div>
+          <div class="btn-row">${btn(res.answered ? "Weitermachen →" : "Jetzt starten →", start, { cls: "wide" })}</div>
+          <div class="caption">Dauert etwa 5 Minuten. Alles bleibt auf deinem Computer.</div></div></div>`, { iconName: "profile" })}
+        ${stamm}
+      </div>`);
+  }
+
+  const T = INVESTOR_TYPES[res.type];
+  const radarItems = Object.keys(PSYCH_DIMS).map((d) => ({ label: SHORT_DIM[d], value: res.dims[d] }));
+  const dimRows = Object.entries(PSYCH_DIMS).map(([d, info]) => `<div class="goal"><div class="row"><span>${info.name}</span><b class="right">${res.dims[d] === null ? "–" : fmtPct(res.dims[d], 0)}</b></div>${progress(res.dims[d] || 0)}<div class="caption">${info.text}</div></div>`).join("");
+
+  // Risiko: Selbstbild vs. Messung vs. Depot
+  const actual = st.riskScore();
+  const scale = (v, label, col) => `<div class="rscale"><span>${label}</span><div class="rtrack"><div class="rfill" style="width:${((v - 1) / 6 * 100).toFixed(0)}%;background:${col}"></div></div><b>${fmtNum(v, v % 1 ? 1 : 0)}</b></div>`;
+  let gapText = "Selbstbild, Antworten und Depot passen gut zusammen. 👍";
+  if (Math.abs(p.risk - res.measuredRisk) >= 2) gapText = `Dein Selbstbild (${p.risk}) weicht deutlich von deinen Antworten (${res.measuredRisk}) ab. Antworten in konkreten Situationen sind meist ehrlicher als Selbsteinschätzungen.`;
+  if (actual > res.measuredRisk + 1) gapText += ` ⚠ Dein Depot (${fmtNum(actual, 1)}) ist riskanter, als es zu dir passt – in einem Crash könnte das zu Panik führen.`;
+  const riskCard = card("Risiko: Selbstbild · Messung · Depot", scale(p.risk, "Selbstbild", C.gray) + scale(res.measuredRisk, "Gemessen", C.purple) + scale(actual, "Dein Depot", actual > res.measuredRisk + 1 ? C.yellow : C.blue) +
+    `<p class="caption">${gapText}</p><div class="btn-row">${p.risk !== res.measuredRisk ? btn(`Risikoprofil auf ${res.measuredRisk} setzen`, () => { p.risk = res.measuredRisk; st.save(); toast("Risikoprofil aktualisiert."); render(); }, { small: true }) : ""}
+    ${actual > res.measuredRisk + 1 ? btn("Zielaufteilung anpassen", () => navigate("portfolio"), { secondary: true, small: true }) : ""}</div>`, { iconName: "goals" });
+
+  const lam = res.lambda;
+  const lossCard = card("Verlustaversion λ (Lambda)", lam === null ? `<p class="muted">Beantworte die Münzwurf-Frage, um deinen Wert zu sehen.</p>` : `
+    <div class="lambda"><span class="lambda-v">${fmtNum(lam, 1)}</span><div><b>${lam <= 1.5 ? "gering" : lam <= 2.2 ? "durchschnittlich" : "hoch"}</b><div class="caption">100 € Verlust fühlen sich für dich an wie ${fmtEur(100 * lam)} entgangener Gewinn. Typisch sind 1,5 bis 2,5.</div></div></div>
+    ${progress(Math.min(lam / 4, 1))}<div class="caption">Je höher λ, desto eher verkaufst du in Krisen oder legst gar nicht erst an. Gegenmittel: seltener ins Depot schauen, in Jahren denken.</div>`, { iconName: "info" });
+
+  const kn = ["q-kn1", "q-kn2", "q-kn3"].filter((id) => {
+    const q = PSYCH_QUESTIONS.find((x) => x[0] === id);
+    return ps.answers[id] !== undefined && q[4][ps.answers[id]][1] === 1;
+  }).length;
+  const knCard = card("Finanzwissen: die großen Drei", `<div class="lambda"><span class="lambda-v">${kn}/3</span><div><b>${kn === 3 ? "Alle richtig!" : kn === 2 ? "Fast!" : "Da geht noch was"}</b>
+    <div class="caption">Zinseszins, Inflation, Streuung. In Deutschland beantwortet nur etwa die Hälfte der Erwachsenen alle drei richtig.</div></div></div>
+    ${kn < 3 ? btn("Zu den Lektionen", () => navigate("learn"), { secondary: true, small: true }) : ""}`, { iconName: "learn" });
+
+  const biasCards = res.biases.length ? res.biases.map((b) => `<div class="bias"><div class="row"><b>⚠️ ${b.name}</b><span class="right caption">${b.n}× erkannt</span></div>
+      <p class="caption">${b.text}</p><p><span class="pos">Gegenmittel:</span> ${b.cure}</p>
+      ${b.go && SECTIONS[b.go] && b.go !== "profile" ? btn(`Zu: ${SECTIONS[b.go].title}`, () => navigate(b.go), { secondary: true, small: true }) : ""}</div>`).join("")
+    : `<p class="pos">Keine typischen Denkfallen erkannt. Stark! Bleib trotzdem wachsam – unter Stress ändert sich Verhalten.</p>`;
+
+  // Verhalten im Depot
+  const tx30 = st.data.transactions.filter((t) => (t.kind === "Kauf" || t.kind === "Verkauf") && t.date >= todayIso(-30)).length;
+  const alloc = Object.fromEntries(st.allocation().map(([c, , s]) => [c, s]));
+  const pos = st.positions();
+  const biggest = pos.slice().sort((a, b) => b.weight - a.weight)[0];
+  const losers = pos.filter((x) => x.plPct < -0.1).length;
+  const cashQ = alloc["Cash"] || 0;
+  const behave = [
+    ["🔁 Handelsaktivität", `${tx30} Käufe/Verkäufe in 30 Tagen`, tx30 > 8 ? "Sehr aktiv – häufiger Handel kostet Gebühren und senkt im Schnitt die Rendite (Barber & Odean)." : "Ruhig – gut so. Weniger ist beim Investieren oft mehr."],
+    ["🪙 Krypto-Anteil", fmtPct(alloc["Krypto"] || 0, 0), (alloc["Krypto"] || 0) > (p.risk >= 6 ? 0.1 : 0.05) ? "Über deiner eigenen Regel. Krypto kann 70 % fallen – passt das zu deiner Gelassenheit?" : "Im Rahmen deiner Regel."],
+    ["🎯 Größte Position", biggest ? `${biggest.a.name} · ${fmtPct(biggest.weight, 0)}` : "–", biggest && biggest.weight > 0.3 ? "Klumpenrisiko – oft ein Zeichen von Selbstüberschätzung oder Ankereffekt." : "Gut verteilt."],
+    ["💶 Cash-Quote", fmtPct(cashQ, 0), cashQ > 0.3 ? "Viel Bargeld: Sicherheitsbedürfnis oder Angst vor dem Einstieg? Inflation frisst jedes Jahr Kaufkraft." : cashQ < 0.03 ? "Kaum Puffer – ein Notgroschen schützt vor Notverkäufen." : "Gesunder Puffer."],
+    ["📉 Positionen im Minus (>10 %)", String(losers), losers ? "Prüfe: Hältst du sie, weil die Aussichten stimmen – oder um den Verlust nicht ‚wahr‘ zu machen?" : "Keine größeren Verlustpositionen."],
+  ].map(([l, v, d]) => `<div class="metric"><div class="row"><span>${l}</span><b class="right">${v}</b></div><div class="caption">${d}</div></div>`).join("");
+
+  // Regeln & Krisenplan
+  const suggested = [...new Set(res.biases.map((b) => RULE_FOR_BIAS[b.key]).filter(Boolean)
+    .concat(["Ich investiere nur Geld, das ich mindestens 5 Jahre nicht brauche.", "Ich prüfe einmal im Jahr meine Aufteilung und rebalanciere."]))];
+  const rules = suggested.map((r) => `<label class="toggle-row rule"><span>${esc(r)}</span><input type="checkbox" class="switch" ${ps.rules.includes(r) ? "checked" : ""} data-change="${on((el) => {
+    ps.rules = el.checked ? [...ps.rules, r] : ps.rules.filter((x) => x !== r); st.save();
+  })}"></label>`).join("");
+  const crisis = card("Mein Krisenplan (Odysseus-Vertrag)", `<p class="caption">Odysseus ließ sich an den Mast binden, um den Sirenen zu widerstehen. Schreib jetzt – in Ruhe – auf, was du tust, wenn die Märkte crashen. Dein zukünftiges Ich liest das im Ernstfall.</p>
+    <textarea class="input code" id="crisis" rows="6" placeholder="Wenn mein Depot 30 % fällt, dann werde ich …&#10;Ich werde NICHT …&#10;Ich rufe vorher … an / lese …">${esc(ps.crisisPlan)}</textarea>
+    <div class="btn-row">${btn("Krisenplan speichern", () => { ps.crisisPlan = $("crisis").value; st.save(); toast("Krisenplan gespeichert."); console.log("Krisenplan gespeichert."); }, { small: true })}
+    ${btn("Vorlage einfügen", () => { $("crisis").value = `Wenn mein Depot 30 % fällt, dann werde ich nichts verkaufen und meinen Sparplan weiterlaufen lassen.\nIch werde NICHT in Panik alles verkaufen, weil Crashs bisher immer wieder aufgeholt wurden.\nIch schaue frühestens in einem Monat wieder ins Depot und lese vorher diesen Plan.\nMein Notgroschen von ___ € liegt sicher auf dem Tagesgeld.`; }, { secondary: true, small: true })}</div>`, { iconName: "goals" });
+
+  return screen("Anlegerprofil", `Psychologie-Check ${ps.doneAt ? "vom " + ps.doneAt : "(" + res.answered + " von " + res.total + " Fragen)"} · Wie tickst du beim Geld?`, null, `
+    <div class="grid3 wide-mid">
+      ${card("Dein Profil in 8 Dimensionen", radar(radarItems), { iconName: "profile" })}
+      ${card(`${T.emoji} ${T.name}`, `<p>${T.text}</p><div class="kv"><span>💪 Stärke</span><b class="pos">${T.strength}</b></div><div class="kv"><span>⚠️ Gefahr</span><b class="warn-text">${T.risk}</b></div>
+        <div class="console-label">Deine nächsten Schritte</div>${T.tips.map((t) => `<div class="check">→ ${t}</div>`).join("")}`, { iconName: "goals", cls: "type-card" })}
+      ${card("Dimensionen im Detail", dimRows, { iconName: "info", cls: "scroll-card" })}
+    </div>
+    <div class="grid3">${riskCard}${lossCard}${knCard}</div>
+    <div class="grid2">
+      ${card(`Deine Denkfallen (${res.biases.length})`, biasCards, { iconName: "info" })}
+      ${card("Was dein Depot über dich verrät", behave + hint("Wir vergleichen deine Antworten mit deinem tatsächlichen Verhalten im Demo-Depot. Oft zeigt das Verhalten mehr als jede Selbsteinschätzung.", "Wie lesen?"), { iconName: "portfolio" })}
+    </div>
+    <div class="grid2">
+      ${crisis}
+      ${card(`Meine Anlageregeln (${ps.rules.length} aktiv)`, rules + `<div class="caption">Abgeleitet aus deinen Denkfallen. Schalte die Regeln ein, die du dir selbst versprichst.</div>`, { iconName: "learn" })}
+    </div>
+    <div class="grid2">${stamm}${card("Fragebogen", `<p>${res.answered} von ${res.total} Fragen beantwortet.</p><div class="btn-row">
+      ${res.answered < res.total ? btn("Offene Fragen beantworten", start, { small: true }) : ""}${btn("Antworten ansehen / ändern", () => { view.psychQuiz = true; view.psychIdx = 0; render({ top: true }); }, { secondary: true, small: true })}
+      ${btn("Neu starten", restart, { secondary: true, small: true })}</div>
+      <div class="caption">Lernwerkzeug, kein psychologisches Gutachten und keine Anlageberatung. Grundlagen: Prospect Theory (Kahneman & Tversky), Behavioral Finance (Thaler), Financial Literacy (Lusardi & Mitchell).</div>`, { iconName: "profile" })}</div>`);
+};
+
+// ---------------------------------------------------------------------
 // Einstellungen
 // ---------------------------------------------------------------------
 PAGES.settings = () => {
@@ -2191,8 +3193,17 @@ PAGES.settings = () => {
       openOnboarding();
     }
   };
-  return screen("Einstellungen", "Profil, Schrift, Hinweise", null, `
-    ${card("Bedienung", toggle("Einfacher Modus (größere Schrift, Erklärungen immer sichtbar)", p.simple, (v) => { p.simple = v; st.save(); applySimple(); render(); }), { iconName: "settings" })}
+  return screen("Einstellungen", "Profil, Darstellung, Nachrichten, Hinweise", null, `
+    <div class="grid2">
+    ${card("Bedienung & Darstellung", toggle("Einfacher Modus (größere Schrift, Erklärungen immer sichtbar)", p.simple, (v) => { p.simple = v; st.save(); applySimple(); render(); }) +
+      `<div class="field"><span>Dunkelmodus-Farbe</span>${segmented(["Schwarz", "Nachtblau"], st.data.theme === "nachtblau" ? "Nachtblau" : "Schwarz", (v) => { st.data.theme = v.toLowerCase(); st.save(); applySimple(); render(); })}</div>
+      <div class="caption">Corporate State ist fürs Querformat gebaut (am besten ab 1280 Pixel Breite).</div>`, { iconName: "settings" })}
+    ${card("Nachrichten-Quellen", `<p class="caption">Ohne Anmeldung: tagesschau.de, Google News (Börse Deutschland und Weltmärkte), CNBC und MarketWatch.</p>
+      <label class="field"><span>Optional: kostenloser Finnhub-Schlüssel (finnhub.io → „Get free API key“)</span>
+      <input class="input" id="news-key" value="${esc(st.data.newsKey || "")}" placeholder="z. B. c1a2b3c4d5e6f7g8h9i0" autocomplete="off" spellcheck="false"></label>
+      <div class="btn-row">${btn("Speichern & neu laden", () => { const k = $("news-key").value.trim(); if (k && !/^[a-z0-9]{10,64}$/i.test(k)) throw new Error("Der Schlüssel besteht nur aus Buchstaben und Zahlen."); st.data.newsKey = k; st.save(); toast("Gespeichert – Nachrichten werden neu geladen."); loadNewsData(true); }, { small: true })}</div>
+      <div class="caption">Der Schlüssel wird nur lokal gespeichert und nur an finnhub.io gesendet.</div>`, { iconName: "news" })}
+    </div>
     ${card("Profil", `
       ${row("Name", `<b>${esc(p.name) || "–"}</b>`)}${row("Alter", `<b>${p.age}</b>`)}${row("Risikobereitschaft", `<b>${p.risk} / 7</b>`)}
       ${row("Werte", `<b>${p.values.join(", ") || "–"}</b>`)}
@@ -2205,6 +3216,7 @@ PAGES.settings = () => {
 
 function applySimple() {
   document.documentElement.classList.toggle("simple", !!st.profile.simple);
+  document.documentElement.setAttribute("data-theme", st.data.theme === "nachtblau" ? "nachtblau" : "schwarz");
 }
 
 // ---------------------------------------------------------------------
@@ -2255,7 +3267,7 @@ function ensureLayout() {
   if ($("app") && $("screen")) return;
   document.body.innerHTML = `<div id="app"><aside id="sidebar"></aside><main id="detail"><header id="navbar"></header>
     <div id="screen"></div></main><nav id="tabbar"></nav></div><div id="sheet-layer"></div><div id="toast"></div>`;
-  console.log("Hinweis: index.html ohne InvestMind-Gerüst – Gerüst wurde automatisch erstellt.");
+  console.log("Hinweis: index.html ohne Corporate-State-Gerüst – Gerüst wurde automatisch erstellt.");
 }
 function ensureStyles() {
   const loaded = getComputedStyle(document.documentElement).getPropertyValue("--bg-top").trim();
@@ -2301,6 +3313,13 @@ function allowInlineStyles() {
   console.log("Hinweis: index.html erlaubt keine Inline-Styles – Farben werden per JavaScript gesetzt.");
 }
 
+// Hinweis im Hochformat: Die App ist fürs Querformat gebaut
+function addRotateHint() {
+  if ($("rotate-hint")) return;
+  document.body.insertAdjacentHTML("beforeend", `<div id="rotate-hint"><span>↻</span> <b>Querformat empfohlen.</b> Dreh dein Gerät oder zieh das Fenster breiter.<button id="rotate-x">✕</button></div>`);
+  $("rotate-x").addEventListener("click", () => $("rotate-hint").remove());
+}
+
 async function start() {
   ensureLayout();
   ensureStyles();
@@ -2315,7 +3334,10 @@ async function start() {
   if (!st.profile.onboarded) openOnboarding();
   setInterval(liveTick, 3000);
   window.addEventListener("resize", () => { if (view.section === "city") drawCity(); });
-  console.log(`InvestMind bereit – ${Object.keys(st.assets).length} Assets, ${COURSES.length} Kurse geladen.`);
+  addRotateHint();
+  console.log(`${APP_NAME} bereit – ${Object.keys(st.assets).length} Assets, ${COURSES.length} Kurse, ${PSYCH_QUESTIONS.length} Profil-Fragen geladen.`);
+  loadNewsData(false);
+  setInterval(() => loadNewsData(false), 10 * 60 * 1000);   // alle 10 Minuten neue Nachrichten
 }
 
 window.addEventListener("error", (e) => console.error(`${e.message} (${(e.filename || "").split("/").pop()}:${e.lineno})`));
@@ -2332,5 +3354,5 @@ setTimeout(() => start().catch((err) => {
 // EINGEBAUTES DESIGN (automatisch aus styles.css erzeugt – nicht von Hand ändern)
 // =====================================================================
 // INVESTMIND_CSS_START
-var INVESTMIND_CSS = ":root {\n  --bg-top: #090e24;\n  --bg-bottom: #121536;\n  --card: #161d42;\n  --card-raised: #1f2654;\n  --card-border: rgba(255, 255, 255, 0.08);\n  --blue: #4d7dff;\n  --purple: #8c5ef5;\n  --lavender: #b8adff;\n  --sky: #73bfff;\n  --gray: #8c96b3;\n  --text: #ffffff;\n  --text2: #a8b3d4;\n  --text3: #7a85a8;\n  --green: #5cdba8;\n  --red: #ff7380;\n  --yellow: #ffc759;\n  --accent: linear-gradient(90deg, var(--blue), var(--purple));\n  --radius: 18px;\n  --sidebar: 290px;\n  color-scheme: dark;\n  font-size: 15px;\n}\nhtml.simple { font-size: 18px; }\n\n* { box-sizing: border-box; }\nhtml, body { margin: 0; height: 100%; }\nbody {\n  font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", system-ui, Roboto, \"Helvetica Neue\", Arial, sans-serif;\n  color: var(--text);\n  background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));\n  -webkit-font-smoothing: antialiased;\n  overflow: hidden;\n}\nbutton { font: inherit; color: inherit; }\nh1, h2, h3, p { margin: 0; }\np { line-height: 1.45; margin: 6px 0; }\nb { font-weight: 650; }\n\n/* ---------- Grundaufbau ---------- */\n#app { display: grid; grid-template-columns: var(--sidebar) 1fr; height: 100vh; }\n#sidebar {\n  background: var(--bg-top);\n  border-right: 1px solid var(--card-border);\n  overflow-y: auto;\n  padding: 14px 12px 20px;\n  display: flex; flex-direction: column;\n}\n#detail { overflow-y: auto; position: relative; scroll-behavior: auto; }\n#screen { max-width: 1100px; margin: 0 auto; padding: 4px 22px 40px; }\n#tabbar { display: none; }\n\n/* ---------- Seitenleiste (wie iPadOS) ---------- */\n.brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 14px; }\n.brand-icon {\n  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;\n  background: var(--accent); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35);\n}\n.brand-icon .ic { width: 24px; height: 24px; color: #fff; }\n.brand-icon.big { width: 72px; height: 72px; border-radius: 20px; margin: 0 auto 14px; }\n.brand-icon.big .ic { width: 40px; height: 40px; }\n.brand-name { font-size: 1.25rem; font-weight: 700; }\n.brand-claim { font-size: 0.72rem; color: var(--text2); }\n.side-group { font-size: 0.8rem; font-weight: 650; color: var(--text3); padding: 14px 10px 4px; }\n.side-item {\n  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;\n  background: none; border: 0; padding: 8px 10px; border-radius: 10px; cursor: pointer;\n}\n.side-item:hover { background: rgba(255, 255, 255, 0.05); }\n.side-item.on { background: var(--blue); }\n.side-icon { width: 28px; height: 28px; display: grid; place-items: center; color: var(--lavender); flex: none; }\n.side-item.on .side-icon { color: #fff; }\n.side-icon .ic { width: 20px; height: 20px; }\n.side-text { display: flex; flex-direction: column; font-size: 0.97rem; }\n.side-text small { font-size: 0.75rem; color: var(--text2); margin-top: 1px; }\n.side-item.on .side-text small { color: rgba(255, 255, 255, 0.85); }\n.side-footer { margin-top: auto; padding: 22px 10px 0; }\n.quote { font-size: 0.75rem; font-style: italic; color: var(--text3); margin-top: 8px; line-height: 1.4; }\n\n/* ---------- Navigationsleiste oben ---------- */\n#navbar {\n  position: sticky; top: 0; z-index: 5; height: 50px;\n  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 14px;\n  background: rgba(9, 14, 36, 0.72); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);\n  border-bottom: 1px solid var(--card-border);\n}\n.nav-title { font-weight: 650; font-size: 1rem; }\n.nav-right { justify-self: end; font-size: 0.8rem; color: var(--text2); }\n.live-dot { color: var(--green); animation: pulse 2s infinite; }\n@keyframes pulse { 50% { opacity: 0.35; } }\n.nav-back, .nav-menu {\n  display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; cursor: pointer;\n  color: var(--sky); font-size: 1rem; padding: 6px 4px;\n}\n.nav-back .ic { width: 20px; height: 20px; }\n.nav-menu { display: none; }\n.nav-menu .ic { width: 22px; height: 22px; }\n\n/* ---------- Bildschirm-Kopf ---------- */\n.screen-head { padding: 18px 0 14px; }\n.title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\nh1 { font-size: 2.2rem; font-weight: 750; letter-spacing: -0.02em; }\nh2 { font-size: 1.4rem; font-weight: 700; margin-bottom: 10px; }\n.subtitle { color: var(--text2); font-size: 1rem; margin-top: 4px; }\n.badge {\n  font-size: 0.68rem; font-weight: 750; letter-spacing: 0.06em; padding: 4px 10px;\n  border-radius: 999px; border: 1px solid;\n}\n.footnote { color: var(--text3); font-size: 0.75rem; margin-top: 18px; }\n\n/* ---------- Karten ---------- */\n.card {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: var(--radius);\n  padding: 16px; margin-bottom: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.18);\n  min-width: 0;\n}\n.card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }\n.card-head h3 { font-size: 1.05rem; font-weight: 650; }\n.card-head .ic { width: 18px; height: 18px; flex: none; }\n.trailing { font-size: 0.78rem; color: var(--text2); }\n.spacer { flex: 1; }\n.ic.lav, .lav { color: var(--lavender); }\n\n.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }\n.grid2 > .card { margin-bottom: 0; }\n.grid2 { margin-bottom: 16px; }\n.grid2.wide-left { grid-template-columns: 1.6fr 1fr; }\n.grid2.top { align-items: start; }\n\n.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tile {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 16px; padding: 14px 16px;\n}\n#sim-tiles .tiles { margin: 12px 0 0; }\n#sim-tiles .tile { background: var(--card-raised); }\n.tile-label { font-size: 0.8rem; color: var(--text2); }\n.tile-value { font-size: 1.45rem; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.tile-sub { font-size: 0.78rem; color: var(--text3); margin-top: 3px; }\n\n/* ---------- Text & Farben ---------- */\n.caption { font-size: 0.8rem; color: var(--text2); line-height: 1.4; }\n.muted { color: var(--text3); }\n.pos { color: var(--green); }\n.neg { color: var(--red); }\n.warn-text { color: var(--yellow); }\n.mono, .code, .console { font-family: \"SF Mono\", ui-monospace, Menlo, Consolas, \"Liberation Mono\", monospace; }\n.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }\n.row .right { text-align: right; }\n.check { padding: 4px 0; }\n\n/* ---------- Knöpfe ---------- */\n.btn {\n  border: 0; border-radius: 12px; padding: 10px 16px; cursor: pointer; font-weight: 600; font-size: 0.95rem;\n  transition: transform 0.08s ease, filter 0.15s ease;\n}\n.btn:active { transform: scale(0.97); }\n.btn.primary { background: var(--accent); color: #fff; box-shadow: 0 6px 16px rgba(77, 125, 255, 0.28); }\n.btn.secondary { background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); }\n.btn:hover { filter: brightness(1.1); }\n.btn.small { padding: 7px 12px; font-size: 0.85rem; border-radius: 10px; }\n.btn.round { width: 32px; height: 32px; padding: 0; border-radius: 50%; }\n.btn.wide { min-width: 240px; padding: 14px 24px; font-size: 1.05rem; }\n.btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; transform: none; }\n.btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }\n.btn-row.end { justify-content: flex-end; }\n.btn-row.center { justify-content: center; }\n\n.segmented {\n  display: inline-flex; flex-wrap: wrap; background: rgba(255, 255, 255, 0.06); border-radius: 10px; padding: 3px; gap: 2px;\n}\n.segmented button {\n  border: 0; background: none; padding: 6px 14px; border-radius: 8px; cursor: pointer; color: var(--text2); font-size: 0.9rem;\n}\n.segmented button.on { background: var(--card-raised); color: #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); font-weight: 600; }\n\n/* ---------- Eingaben ---------- */\n.input {\n  background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); border-radius: 10px;\n  padding: 10px 12px; font: inherit; width: 100%; outline: none;\n}\n.input:focus { border-color: var(--purple); box-shadow: 0 0 0 3px rgba(140, 94, 245, 0.25); }\n.input:disabled { opacity: 0.55; }\nselect.input { cursor: pointer; }\n.input-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }\n.input-row .input { flex: 1; min-width: 140px; width: auto; }\n.unit { color: var(--text2); margin-right: 6px; }\n.field { display: block; margin: 10px 0; }\n.field > span { display: block; font-size: 0.82rem; color: var(--text2); margin-bottom: 6px; }\n.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 16px; align-items: end; }\n\n.slider { margin: 10px 0 12px; }\n.slider-head { display: flex; justify-content: space-between; font-size: 0.88rem; color: var(--text2); margin-bottom: 4px; }\n.slider-head b { color: var(--text); font-variant-numeric: tabular-nums; }\ninput[type=\"range\"] { width: 100%; accent-color: var(--purple); cursor: pointer; }\n\n.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; cursor: pointer; }\n.switch {\n  appearance: none; -webkit-appearance: none; width: 50px; height: 30px; border-radius: 999px; flex: none;\n  background: rgba(255, 255, 255, 0.16); position: relative; cursor: pointer; transition: background 0.2s;\n}\n.switch::after {\n  content: \"\"; position: absolute; top: 2px; left: 2px; width: 26px; height: 26px; border-radius: 50%;\n  background: #fff; transition: transform 0.2s; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);\n}\n.switch:checked { background: var(--green); }\n.switch:checked::after { transform: translateX(20px); }\n\n/* ---------- Fortschritt ---------- */\n.progress { height: 8px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; margin: 6px 0; }\n.progress > div { height: 100%; background: var(--accent); border-radius: 999px; }\n.progress.big { height: 12px; }\n\n/* ---------- Listen (wie List in SwiftUI) ---------- */\n.list { display: flex; flex-direction: column; }\n.list-row {\n  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;\n  background: none; border: 0; border-bottom: 1px solid var(--card-border); padding: 10px 4px; cursor: pointer;\n}\n.list-row:last-child { border-bottom: 0; }\n.list-row:hover { background: rgba(255, 255, 255, 0.03); }\n.list-row .grow { flex: 1; display: flex; flex-direction: column; min-width: 0; }\n.list-row small { color: var(--text3); font-size: 0.78rem; margin-top: 2px; }\n.list-row .num { font-variant-numeric: tabular-nums; min-width: 92px; text-align: right; }\n.list-row .chg { min-width: 96px; font-size: 0.88rem; }\n.chev { color: var(--text3); font-size: 1.3rem; }\n.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }\n.spark { width: 110px; height: 32px; flex: none; }\n\n/* ---------- Diagramme ---------- */\n.chart { width: 100%; height: auto; display: block; }\n.chart .grid { stroke: rgba(255, 255, 255, 0.07); stroke-width: 1; }\n.chart .zero { stroke: rgba(255, 255, 255, 0.4); stroke-width: 1.2; stroke-dasharray: 4 4; }\n.chart .axis { fill: var(--text3); font-size: 13px; }\n.chart .bar-val { fill: var(--text); font-size: 13px; font-weight: 600; }\n.donut-wrap { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\n.donut-small { fill: var(--text2); font-size: 11px; }\n.donut-big { fill: var(--text); font-size: 17px; font-weight: 700; }\n.legends { flex: 1; min-width: 180px; }\n.legend { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 0.88rem; }\n.legend i { width: 10px; height: 10px; border-radius: 3px; }\n.legend em { font-style: normal; color: var(--text3); font-size: 0.8rem; min-width: 70px; text-align: right; }\n.legend-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }\n.legend-line i { width: 14px; height: 4px; border-radius: 2px; display: inline-block; margin-left: 8px; }\n\n/* ---------- Inhalte Übersicht ---------- */\n.goal { margin-bottom: 12px; }\n.news { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--card-border); }\n.news:last-child { border-bottom: 0; }\n.news > i { width: 8px; height: 8px; border-radius: 50%; margin-top: 7px; flex: none; }\n.news p { color: var(--text2); font-size: 0.9rem; margin: 3px 0 0; }\n.cycle { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.cycle-step { background: var(--card-raised); border-radius: 999px; padding: 6px 12px 6px 6px; display: flex; align-items: center; gap: 8px; font-size: 0.9rem; }\n.cycle-step span { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; font-size: 0.78rem; font-weight: 700; }\n.cycle-arrow { color: var(--text3); }\n\n.banner { display: flex; gap: 10px; padding: 12px 14px; border-radius: 14px; margin-bottom: 16px; font-size: 0.9rem; line-height: 1.45; }\n.banner.warn { background: rgba(255, 199, 89, 0.1); border: 1px solid rgba(255, 199, 89, 0.3); color: #ffe2a8; }\n.lock { background: rgba(255, 199, 89, 0.1); color: var(--yellow); border-radius: 12px; padding: 10px 12px; margin: 10px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 600; font-size: 0.9rem; }\n.price-big { font-size: 2rem; font-weight: 750; margin-bottom: 8px; }\n.price-big small { font-size: 1rem; font-weight: 500; }\n.calc {\n  background: rgba(184, 173, 255, 0.08); border-radius: 12px; padding: 12px; margin-top: 12px;\n  white-space: pre-line; color: var(--lavender); font-size: 0.88rem; line-height: 1.6;\n}\n.calc b { color: var(--text); }\n.step { display: flex; gap: 12px; padding: 6px 0; }\n.step > span { width: 26px; height: 26px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.8rem; flex: none; }\n.alloc { border-bottom: 1px solid var(--card-border); }\n.alloc .right { display: flex; align-items: center; gap: 6px; }\n.alloc .right b { min-width: 46px; text-align: right; margin-right: 6px; }\n\n/* ---------- Erklärungen (aufklappbar) ---------- */\n.hint { margin-top: 12px; background: rgba(115, 191, 255, 0.07); border-radius: 12px; padding: 10px 12px; }\n.hint summary { cursor: pointer; color: var(--sky); font-size: 0.88rem; font-weight: 600; display: flex; align-items: center; gap: 6px; list-style: none; }\n.hint summary::-webkit-details-marker { display: none; }\n.hint summary .ic { width: 16px; height: 16px; }\n.hint p { color: var(--text2); font-size: 0.88rem; margin: 8px 0 2px; }\n\n/* ---------- Lernen ---------- */\n.lesson-num { width: 30px; height: 30px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.85rem; flex: none; }\n.lesson-num.done { background: var(--green); color: #0b1030; }\n.lesson-text { white-space: pre-wrap; font-size: 1.05rem; line-height: 1.6; }\n.option .radio { color: var(--lavender); width: 20px; }\n.option.right-answer { background: rgba(92, 219, 168, 0.12); }\n.option.wrong-answer { background: rgba(255, 199, 89, 0.1); }\n\n/* ---------- Krypto-Labor ---------- */\n.blocks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin: 10px 0; }\n.block { background: var(--card-raised); border-radius: 14px; padding: 12px; border: 2px solid; }\n.block.ok { border-color: rgba(92, 219, 168, 0.6); }\n.block.bad { border-color: rgba(255, 115, 128, 0.7); }\n.block .input { margin: 8px 0; background: var(--card); }\n.block .mono { font-size: 0.78rem; word-break: break-all; margin-top: 4px; }\n.code {\n  width: 100%; background: #0b0f26; color: var(--lavender); border: 1px solid var(--card-border); border-radius: 12px;\n  padding: 12px; font-size: 0.9rem; line-height: 1.5; resize: vertical; outline: none;\n}\n.code:focus { border-color: var(--purple); }\n.console-label { font-size: 0.75rem; color: var(--text3); margin: 14px 0 4px; text-transform: uppercase; letter-spacing: 0.08em; }\n.console {\n  background: #05081a; border-radius: 12px; padding: 12px; margin: 0; font-size: 0.85rem; line-height: 1.55;\n  white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow: auto; border: 1px solid var(--card-border);\n}\n.c-echo { color: var(--text3); }\n.c-info { color: var(--text); }\n.c-ok { color: var(--green); }\n.c-err { color: var(--red); }\n.hash-out { margin-top: 10px; color: var(--lavender); word-break: break-all; font-size: 0.95rem; }\n\n/* ---------- Immobilien-Labor ---------- */\n.city-canvas { width: 100%; height: auto; border-radius: 14px; display: block; cursor: pointer; }\n.tools { display: flex; flex-direction: column; gap: 3px; }\n.tool {\n  display: flex; align-items: center; gap: 10px; background: none; border: 1px solid transparent; border-radius: 10px;\n  padding: 6px 8px; cursor: pointer; text-align: left;\n}\n.tool:hover { background: rgba(255, 255, 255, 0.04); }\n.tool.on { background: var(--card-raised); border-color: var(--purple); }\n.tool i { width: 16px; height: 16px; border-radius: 4px; flex: none; }\n.tool span { flex: 1; font-size: 0.92rem; }\n.tool small { color: var(--text3); font-size: 0.78rem; }\n.city-grid { display: grid; gap: 3px; margin-top: 8px; max-width: 260px; }\n.cell { aspect-ratio: 1; border: 2px solid transparent; border-radius: 5px; cursor: pointer; color: var(--green); font-size: 0.7rem; padding: 0; }\n.cell.sel { border-color: #fff; }\n\n/* ---------- Strategie-Labor ---------- */\n.matrix { display: grid; grid-template-columns: auto 1fr 1fr; gap: 8px; margin: 14px 0; max-width: 560px; }\n.m-head { font-size: 0.82rem; color: var(--text2); display: flex; flex-direction: column; justify-content: center; padding: 4px 8px; }\n.m-head b { color: var(--text); }\n.m-cell { background: var(--card-raised); border-radius: 12px; padding: 16px; text-align: center; font-size: 1.2rem; display: flex; flex-direction: column; align-items: center; }\n.m-cell.nash { background: var(--purple); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35); }\n.m-cell small { font-size: 0.72rem; margin-top: 2px; }\n.history { display: flex; flex-wrap: wrap; gap: 3px; margin: 6px 0; align-items: center; }\n.chip { width: 22px; height: 22px; border-radius: 6px; background: var(--card-raised); display: grid; place-items: center; font-size: 0.75rem; }\n.chip.coop { color: var(--green); }\n.sep { width: 8px; }\n\n/* ---------- Assistent ---------- */\n.chat { height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px; margin-bottom: 12px; }\n.bubble { max-width: 75%; padding: 10px 14px; border-radius: 18px; line-height: 1.45; font-size: 0.95rem; }\n.bubble.bot { background: var(--card-raised); align-self: flex-start; border-bottom-left-radius: 6px; }\n.bubble.me { background: var(--blue); align-self: flex-end; border-bottom-right-radius: 6px; }\n.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }\n.chip-btn {\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 7px 12px;\n  cursor: pointer; font-size: 0.85rem; color: var(--text2);\n}\n.chip-btn:hover { color: var(--text); }\n.chip-btn.on { background: rgba(140, 94, 245, 0.25); border-color: var(--purple); color: #fff; }\n\n/* ---------- Dialoge (Sheets) ---------- */\n.sheet-backdrop {\n  position: fixed; inset: 0; z-index: 50; background: rgba(3, 5, 18, 0.6); backdrop-filter: blur(6px);\n  display: grid; place-items: center; padding: 20px; animation: fade 0.18s ease;\n}\n.sheet {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 22px; padding: 22px;\n  width: min(520px, 100%); max-height: calc(100vh - 40px); overflow-y: auto;\n  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); animation: rise 0.22s ease;\n}\n.sheet-text { color: var(--text2); margin-bottom: 8px; }\n.sheet-backdrop.fullscreen { background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom)); backdrop-filter: none; }\n.sheet-backdrop.fullscreen .sheet { background: transparent; border: 0; box-shadow: none; width: min(620px, 100%); }\n.onb { text-align: left; }\n.onb h1 { text-align: center; font-size: 2rem; }\n.onb > .subtitle { text-align: center; margin-bottom: 18px; }\n@keyframes fade { from { opacity: 0; } }\n@keyframes rise { from { transform: translateY(24px); opacity: 0; } }\n\n#toast {\n  position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 30px); opacity: 0; z-index: 60;\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 10px 18px;\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); transition: all 0.25s ease; pointer-events: none; font-weight: 600; max-width: 90vw;\n}\n#toast.show { opacity: 1; transform: translate(-50%, 0); }\n#toast.ok { border-color: rgba(92, 219, 168, 0.5); }\n#toast.warn { border-color: rgba(255, 199, 89, 0.6); color: #ffe2a8; }\n\n/* ---------- Scrollbalken ---------- */\n::-webkit-scrollbar { width: 10px; height: 10px; }\n::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }\n::-webkit-scrollbar-track { background: transparent; }\n\n/* ---------- Mittlere Breite ---------- */\n@media (max-width: 1050px) {\n  .grid2, .grid2.wide-left { grid-template-columns: 1fr; }\n}\n\n/* ---------- Schmales Fenster: wie iPhone (Reiterleiste unten) ---------- */\n@media (max-width: 760px) {\n  #app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }\n  #sidebar {\n    position: fixed; inset: 0; z-index: 20; width: 100%; transform: translateX(-100%); padding-bottom: 84px;\n    transition: transform 0.25s ease; border-right: 0;\n  }\n  body.menu-open #sidebar { transform: none; }\n  #screen { padding: 4px 16px 30px; }\n  h1 { font-size: 1.8rem; }\n  .nav-menu { display: inline-flex; }\n  #tabbar {\n    display: grid; grid-template-columns: repeat(5, 1fr); z-index: 25;\n    background: rgba(9, 14, 36, 0.92); backdrop-filter: blur(18px); border-top: 1px solid var(--card-border);\n    padding: 6px 4px 8px;\n  }\n  #tabbar button { background: none; border: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 0.68rem; color: var(--text3); cursor: pointer; }\n  #tabbar button .ic { width: 24px; height: 24px; }\n  #tabbar button.on { color: var(--sky); }\n  .list-row .spark, .list-row .chg { display: none; }\n  .tiles { grid-template-columns: 1fr 1fr; }\n  .tile-value { font-size: 1.15rem; }\n}\n";
+var INVESTMIND_CSS = ":root {\n  /* Dunkelmodus \"Schwarz\" (Standard) */\n  --bg-top: #06070b;\n  --bg-bottom: #0a0c12;\n  --side: #08090e;\n  --card: #10131c;\n  --card-raised: #181c28;\n  --card-border: rgba(255, 255, 255, 0.07);\n  --glass: rgba(6, 7, 11, 0.78);\n  --blue: #5b8cff;\n  --purple: #8c5ef5;\n  --lavender: #b8adff;\n  --sky: #73bfff;\n  --gray: #8c96b3;\n  --text: #eef1f8;\n  --text2: #a3abc2;\n  --text3: #6c7590;\n  --green: #3ddc97;\n  --red: #ff5d73;\n  --yellow: #ffc759;\n  --accent: linear-gradient(90deg, var(--blue), var(--purple));\n  --glow: 0 0 0 1px rgba(91, 140, 255, 0.18), 0 12px 32px rgba(0, 0, 0, 0.45);\n  --radius: 16px;\n  --sidebar: 248px;\n  color-scheme: dark;\n  font-size: 15px;\n}\n/* Alternative: das frühere Nachtblau */\nhtml[data-theme=\"nachtblau\"] {\n  --bg-top: #090e24; --bg-bottom: #121536; --side: #090e24; --card: #161d42; --card-raised: #1f2654;\n  --card-border: rgba(255, 255, 255, 0.08); --glass: rgba(9, 14, 36, 0.78);\n  --text: #ffffff; --text2: #a8b3d4; --text3: #7a85a8; --green: #5cdba8; --red: #ff7380;\n}\nhtml.simple { font-size: 18px; }\n\n* { box-sizing: border-box; }\nhtml, body { margin: 0; height: 100%; }\nbody {\n  font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", system-ui, Roboto, \"Helvetica Neue\", Arial, sans-serif;\n  color: var(--text);\n  background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));\n  -webkit-font-smoothing: antialiased;\n  overflow: hidden;\n}\nbutton { font: inherit; color: inherit; }\nh1, h2, h3, p { margin: 0; }\np { line-height: 1.45; margin: 6px 0; }\nb { font-weight: 650; }\n\n/* ---------- Grundaufbau ---------- */\n#app { display: grid; grid-template-columns: var(--sidebar) 1fr; height: 100vh; }\n#sidebar {\n  background: var(--side);\n  border-right: 1px solid var(--card-border);\n  overflow-y: auto;\n  padding: 14px 12px 20px;\n  display: flex; flex-direction: column;\n}\n#detail { overflow-y: auto; position: relative; scroll-behavior: auto; }\n#screen { max-width: 1720px; margin: 0 auto; padding: 4px 28px 40px; }\n#tabbar { display: none; }\n\n/* ---------- Seitenleiste (wie iPadOS) ---------- */\n.brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 14px; }\n.brand-icon {\n  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;\n  background: var(--accent); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35);\n}\n.brand-icon .ic { width: 24px; height: 24px; color: #fff; }\n.brand-icon.big { width: 72px; height: 72px; border-radius: 20px; margin: 0 auto 14px; }\n.brand-icon.big .ic { width: 40px; height: 40px; }\n.brand-name { font-size: 1.25rem; font-weight: 700; }\n.brand-claim { font-size: 0.72rem; color: var(--text2); }\n.side-group { font-size: 0.8rem; font-weight: 650; color: var(--text3); padding: 14px 10px 4px; }\n.side-item {\n  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;\n  background: none; border: 0; padding: 8px 10px; border-radius: 10px; cursor: pointer;\n}\n.side-item:hover { background: rgba(255, 255, 255, 0.05); }\n.side-item.on { background: var(--blue); }\n.side-icon { width: 28px; height: 28px; display: grid; place-items: center; color: var(--lavender); flex: none; }\n.side-item.on .side-icon { color: #fff; }\n.side-icon .ic { width: 20px; height: 20px; }\n.side-text { display: flex; flex-direction: column; font-size: 0.97rem; }\n.side-text small { font-size: 0.75rem; color: var(--text2); margin-top: 1px; }\n.side-item.on .side-text small { color: rgba(255, 255, 255, 0.85); }\n.side-footer { margin-top: auto; padding: 22px 10px 0; }\n.quote { font-size: 0.75rem; font-style: italic; color: var(--text3); margin-top: 8px; line-height: 1.4; }\n\n/* ---------- Navigationsleiste oben ---------- */\n#navbar {\n  position: sticky; top: 0; z-index: 5; height: 50px;\n  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 14px;\n  background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);\n  border-bottom: 1px solid var(--card-border);\n}\n.nav-right { display: flex; align-items: center; gap: 6px; }\n.clock { color: var(--text3); margin-right: 10px; }\n.nav-title { font-weight: 650; font-size: 1rem; }\n.nav-right { justify-self: end; font-size: 0.8rem; color: var(--text2); }\n.live-dot { color: var(--green); animation: pulse 2s infinite; }\n@keyframes pulse { 50% { opacity: 0.35; } }\n.nav-back, .nav-menu {\n  display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; cursor: pointer;\n  color: var(--sky); font-size: 1rem; padding: 6px 4px;\n}\n.nav-back .ic { width: 20px; height: 20px; }\n.nav-menu { display: none; }\n.nav-menu .ic { width: 22px; height: 22px; }\n\n/* ---------- Bildschirm-Kopf ---------- */\n.screen-head { padding: 18px 0 14px; }\n.title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\nh1 { font-size: 2.2rem; font-weight: 750; letter-spacing: -0.02em; }\nh2 { font-size: 1.4rem; font-weight: 700; margin-bottom: 10px; }\n.subtitle { color: var(--text2); font-size: 1rem; margin-top: 4px; }\n.badge {\n  font-size: 0.68rem; font-weight: 750; letter-spacing: 0.06em; padding: 4px 10px;\n  border-radius: 999px; border: 1px solid;\n}\n.footnote { color: var(--text3); font-size: 0.75rem; margin-top: 18px; }\n\n/* ---------- Karten ---------- */\n.card {\n  background: linear-gradient(180deg, rgba(255, 255, 255, 0.018), rgba(255, 255, 255, 0)) , var(--card);\n  border: 1px solid var(--card-border); border-radius: var(--radius);\n  padding: 16px; margin-bottom: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);\n  min-width: 0;\n}\n.card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }\n.card-head h3 { font-size: 1.05rem; font-weight: 650; }\n.card-head .ic { width: 18px; height: 18px; flex: none; }\n.trailing { font-size: 0.78rem; color: var(--text2); }\n.spacer { flex: 1; }\n.ic.lav, .lav { color: var(--lavender); }\n\n.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }\n.grid2 > .card { margin-bottom: 0; }\n.grid2 { margin-bottom: 16px; }\n.grid2.wide-left { grid-template-columns: 1.6fr 1fr; }\n.grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }\n.grid3 > .card { margin-bottom: 0; }\n.grid3.wide-mid { grid-template-columns: 1.05fr 1fr 1fr; }\n.grid-main { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(300px, 1fr); gap: 16px; align-items: start; }\n.rail { position: sticky; top: 96px; }\n.grid2.top { align-items: start; }\n\n.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tiles.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }\n.tiles.inner { margin: 14px 0 0; }\n.tiles.inner .tile { background: var(--card-raised); }\n.tile {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 16px; padding: 14px 16px;\n}\n#sim-tiles .tiles { margin: 12px 0 0; }\n#sim-tiles .tile { background: var(--card-raised); }\n.tile-label { font-size: 0.8rem; color: var(--text2); }\n.tile-value { font-size: 1.45rem; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.tile-sub { font-size: 0.78rem; color: var(--text3); margin-top: 3px; }\n\n/* ---------- Text & Farben ---------- */\n.caption { font-size: 0.8rem; color: var(--text2); line-height: 1.4; }\n.muted { color: var(--text3); }\n.pos { color: var(--green); }\n.neg { color: var(--red); }\n.warn-text { color: var(--yellow); }\n.mono, .code, .console { font-family: \"SF Mono\", ui-monospace, Menlo, Consolas, \"Liberation Mono\", monospace; }\n.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }\n.row .right { text-align: right; }\n.check { padding: 4px 0; }\n\n/* ---------- Knöpfe ---------- */\n.btn {\n  border: 0; border-radius: 12px; padding: 10px 16px; cursor: pointer; font-weight: 600; font-size: 0.95rem;\n  transition: transform 0.08s ease, filter 0.15s ease;\n}\n.btn:active { transform: scale(0.97); }\n.btn.primary { background: var(--accent); color: #fff; box-shadow: 0 6px 16px rgba(77, 125, 255, 0.28); }\n.btn.secondary { background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); }\n.btn:hover { filter: brightness(1.1); }\n.btn.small { padding: 7px 12px; font-size: 0.85rem; border-radius: 10px; }\n.btn.round { width: 32px; height: 32px; padding: 0; border-radius: 50%; }\n.btn.wide { min-width: 240px; padding: 14px 24px; font-size: 1.05rem; }\n.btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; transform: none; }\n.btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }\n.btn-row.end { justify-content: flex-end; }\n.btn-row.center { justify-content: center; }\n\n.segmented {\n  display: inline-flex; flex-wrap: wrap; background: rgba(255, 255, 255, 0.06); border-radius: 10px; padding: 3px; gap: 2px;\n}\n.segmented button {\n  border: 0; background: none; padding: 6px 14px; border-radius: 8px; cursor: pointer; color: var(--text2); font-size: 0.9rem;\n}\n.segmented button.on { background: var(--card-raised); color: #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); font-weight: 600; }\n\n/* ---------- Eingaben ---------- */\n.input {\n  background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); border-radius: 10px;\n  padding: 10px 12px; font: inherit; width: 100%; outline: none;\n}\n.input:focus { border-color: var(--purple); box-shadow: 0 0 0 3px rgba(140, 94, 245, 0.25); }\n.input:disabled { opacity: 0.55; }\nselect.input { cursor: pointer; }\n.input-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }\n.input-row .input { flex: 1; min-width: 140px; width: auto; }\n.unit { color: var(--text2); margin-right: 6px; }\n.field { display: block; margin: 10px 0; }\n.field > span { display: block; font-size: 0.82rem; color: var(--text2); margin-bottom: 6px; }\n.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 16px; align-items: end; }\n\n.slider { margin: 10px 0 12px; }\n.slider-head { display: flex; justify-content: space-between; font-size: 0.88rem; color: var(--text2); margin-bottom: 4px; }\n.slider-head b { color: var(--text); font-variant-numeric: tabular-nums; }\ninput[type=\"range\"] { width: 100%; accent-color: var(--purple); cursor: pointer; }\n\n.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; cursor: pointer; }\n.switch {\n  appearance: none; -webkit-appearance: none; width: 50px; height: 30px; border-radius: 999px; flex: none;\n  background: rgba(255, 255, 255, 0.16); position: relative; cursor: pointer; transition: background 0.2s;\n}\n.switch::after {\n  content: \"\"; position: absolute; top: 2px; left: 2px; width: 26px; height: 26px; border-radius: 50%;\n  background: #fff; transition: transform 0.2s; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);\n}\n.switch:checked { background: var(--green); }\n.switch:checked::after { transform: translateX(20px); }\n\n/* ---------- Fortschritt ---------- */\n.progress { height: 8px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; margin: 6px 0; }\n.progress > div { height: 100%; background: var(--accent); border-radius: 999px; }\n.progress.big { height: 12px; }\n\n/* ---------- Listen (wie List in SwiftUI) ---------- */\n.list { display: flex; flex-direction: column; }\n.list-row {\n  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;\n  background: none; border: 0; border-bottom: 1px solid var(--card-border); padding: 10px 4px; cursor: pointer;\n}\n.list-row:last-child { border-bottom: 0; }\n.list-row:hover { background: rgba(255, 255, 255, 0.03); }\n.list-row .grow { flex: 1; display: flex; flex-direction: column; min-width: 0; }\n.list-row small { color: var(--text3); font-size: 0.78rem; margin-top: 2px; }\n.list-row .num { font-variant-numeric: tabular-nums; min-width: 92px; text-align: right; }\n.list-row .chg { min-width: 96px; font-size: 0.88rem; }\n.chev { color: var(--text3); font-size: 1.3rem; }\n.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }\n.spark { width: 110px; height: 32px; flex: none; }\n\n/* ---------- Diagramme ---------- */\n.chart { width: 100%; height: auto; display: block; }\n.chart .grid { stroke: rgba(255, 255, 255, 0.07); stroke-width: 1; }\n.chart .zero { stroke: rgba(255, 255, 255, 0.4); stroke-width: 1.2; stroke-dasharray: 4 4; }\n.chart .axis { fill: var(--text3); font-size: 13px; }\n.chart .bar-val { fill: var(--text); font-size: 13px; font-weight: 600; }\n.donut-wrap { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\n.donut-small { fill: var(--text2); font-size: 11px; }\n.donut-big { fill: var(--text); font-size: 17px; font-weight: 700; }\n.legends { flex: 1; min-width: 180px; }\n.legend { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 0.88rem; }\n.legend b, .legend em { white-space: nowrap; }\n.legend i { width: 10px; height: 10px; border-radius: 3px; }\n.legend em { font-style: normal; color: var(--text3); font-size: 0.8rem; min-width: 70px; text-align: right; }\n.legend-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }\n.legend-line i { width: 14px; height: 4px; border-radius: 2px; display: inline-block; margin-left: 8px; }\n\n/* ---------- Inhalte Übersicht ---------- */\n.goal { margin-bottom: 12px; }\n.news { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--card-border); }\n.news:last-child { border-bottom: 0; }\n.news > i { width: 8px; height: 8px; border-radius: 50%; margin-top: 7px; flex: none; }\n.news p { color: var(--text2); font-size: 0.9rem; margin: 3px 0 0; }\n.cycle { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.cycle-step { background: var(--card-raised); border-radius: 999px; padding: 6px 12px 6px 6px; display: flex; align-items: center; gap: 8px; font-size: 0.9rem; }\n.cycle-step span { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; font-size: 0.78rem; font-weight: 700; }\n.cycle-arrow { color: var(--text3); }\n\n.banner { display: flex; gap: 10px; padding: 12px 14px; border-radius: 14px; margin-bottom: 16px; font-size: 0.9rem; line-height: 1.45; }\n.banner.warn { background: rgba(255, 199, 89, 0.1); border: 1px solid rgba(255, 199, 89, 0.3); color: #ffe2a8; }\n.lock { background: rgba(255, 199, 89, 0.1); color: var(--yellow); border-radius: 12px; padding: 10px 12px; margin: 10px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 600; font-size: 0.9rem; }\n.price-big { font-size: 2rem; font-weight: 750; margin-bottom: 8px; }\n.price-big small { font-size: 1rem; font-weight: 500; }\n.calc {\n  background: rgba(184, 173, 255, 0.08); border-radius: 12px; padding: 12px; margin-top: 12px;\n  white-space: pre-line; color: var(--lavender); font-size: 0.88rem; line-height: 1.6;\n}\n.calc b { color: var(--text); }\n.step { display: flex; gap: 12px; padding: 6px 0; }\n.step > span { width: 26px; height: 26px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.8rem; flex: none; }\n.alloc { border-bottom: 1px solid var(--card-border); }\n.alloc .right { display: flex; align-items: center; gap: 6px; }\n.alloc .right b { min-width: 46px; text-align: right; margin-right: 6px; }\n\n/* ---------- Erklärungen (aufklappbar) ---------- */\n.hint { margin-top: 12px; background: rgba(115, 191, 255, 0.07); border-radius: 12px; padding: 10px 12px; }\n.hint summary { cursor: pointer; color: var(--sky); font-size: 0.88rem; font-weight: 600; display: flex; align-items: center; gap: 6px; list-style: none; }\n.hint summary::-webkit-details-marker { display: none; }\n.hint summary .ic { width: 16px; height: 16px; }\n.hint p { color: var(--text2); font-size: 0.88rem; margin: 8px 0 2px; }\n\n/* ---------- Lernen ---------- */\n.lesson-num { width: 30px; height: 30px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.85rem; flex: none; }\n.lesson-num.done { background: var(--green); color: #0b1030; }\n.lesson-text { white-space: pre-wrap; font-size: 1.05rem; line-height: 1.6; }\n.option .radio { color: var(--lavender); width: 20px; }\n.option.right-answer { background: rgba(92, 219, 168, 0.12); }\n.option.wrong-answer { background: rgba(255, 199, 89, 0.1); }\n\n/* ---------- Krypto-Labor ---------- */\n.blocks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin: 10px 0; }\n.block { background: var(--card-raised); border-radius: 14px; padding: 12px; border: 2px solid; }\n.block.ok { border-color: rgba(92, 219, 168, 0.6); }\n.block.bad { border-color: rgba(255, 115, 128, 0.7); }\n.block .input { margin: 8px 0; background: var(--card); }\n.block .mono { font-size: 0.78rem; word-break: break-all; margin-top: 4px; }\n.code {\n  width: 100%; background: #0b0f26; color: var(--lavender); border: 1px solid var(--card-border); border-radius: 12px;\n  padding: 12px; font-size: 0.9rem; line-height: 1.5; resize: vertical; outline: none;\n}\n.code:focus { border-color: var(--purple); }\n.console-label { font-size: 0.75rem; color: var(--text3); margin: 14px 0 4px; text-transform: uppercase; letter-spacing: 0.08em; }\n.console {\n  background: #05081a; border-radius: 12px; padding: 12px; margin: 0; font-size: 0.85rem; line-height: 1.55;\n  white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow: auto; border: 1px solid var(--card-border);\n}\n.c-echo { color: var(--text3); }\n.c-info { color: var(--text); }\n.c-ok { color: var(--green); }\n.c-err { color: var(--red); }\n.hash-out { margin-top: 10px; color: var(--lavender); word-break: break-all; font-size: 0.95rem; }\n\n/* ---------- Immobilien-Labor ---------- */\n.city-canvas { width: 100%; height: auto; border-radius: 14px; display: block; cursor: pointer; }\n.tools { display: flex; flex-direction: column; gap: 3px; }\n.tool {\n  display: flex; align-items: center; gap: 10px; background: none; border: 1px solid transparent; border-radius: 10px;\n  padding: 6px 8px; cursor: pointer; text-align: left;\n}\n.tool:hover { background: rgba(255, 255, 255, 0.04); }\n.tool.on { background: var(--card-raised); border-color: var(--purple); }\n.tool i { width: 16px; height: 16px; border-radius: 4px; flex: none; }\n.tool span { flex: 1; font-size: 0.92rem; }\n.tool small { color: var(--text3); font-size: 0.78rem; }\n.city-grid { display: grid; gap: 3px; margin-top: 8px; max-width: 260px; }\n.cell { aspect-ratio: 1; border: 2px solid transparent; border-radius: 5px; cursor: pointer; color: var(--green); font-size: 0.7rem; padding: 0; }\n.cell.sel { border-color: #fff; }\n\n/* ---------- Strategie-Labor ---------- */\n.matrix { display: grid; grid-template-columns: auto 1fr 1fr; gap: 8px; margin: 14px 0; max-width: 560px; }\n.m-head { font-size: 0.82rem; color: var(--text2); display: flex; flex-direction: column; justify-content: center; padding: 4px 8px; }\n.m-head b { color: var(--text); }\n.m-cell { background: var(--card-raised); border-radius: 12px; padding: 16px; text-align: center; font-size: 1.2rem; display: flex; flex-direction: column; align-items: center; }\n.m-cell.nash { background: var(--purple); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35); }\n.m-cell small { font-size: 0.72rem; margin-top: 2px; }\n.history { display: flex; flex-wrap: wrap; gap: 3px; margin: 6px 0; align-items: center; }\n.chip { width: 22px; height: 22px; border-radius: 6px; background: var(--card-raised); display: grid; place-items: center; font-size: 0.75rem; }\n.chip.coop { color: var(--green); }\n.sep { width: 8px; }\n\n/* ---------- Assistent ---------- */\n.chat { height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px; margin-bottom: 12px; }\n.bubble { max-width: 75%; padding: 10px 14px; border-radius: 18px; line-height: 1.45; font-size: 0.95rem; }\n.bubble.bot { background: var(--card-raised); align-self: flex-start; border-bottom-left-radius: 6px; }\n.bubble.me { background: var(--blue); align-self: flex-end; border-bottom-right-radius: 6px; }\n.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }\n.chip-btn {\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 7px 12px;\n  cursor: pointer; font-size: 0.85rem; color: var(--text2);\n}\n.chip-btn:hover { color: var(--text); }\n.chip-btn.on { background: rgba(140, 94, 245, 0.25); border-color: var(--purple); color: #fff; }\n\n/* ---------- Dialoge (Sheets) ---------- */\n.sheet-backdrop {\n  position: fixed; inset: 0; z-index: 50; background: rgba(3, 5, 18, 0.6); backdrop-filter: blur(6px);\n  display: grid; place-items: center; padding: 20px; animation: fade 0.18s ease;\n}\n.sheet {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 22px; padding: 22px;\n  width: min(520px, 100%); max-height: calc(100vh - 40px); overflow-y: auto;\n  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); animation: rise 0.22s ease;\n}\n.sheet-text { color: var(--text2); margin-bottom: 8px; }\n.sheet-backdrop.fullscreen { background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom)); backdrop-filter: none; }\n.sheet-backdrop.fullscreen .sheet { background: transparent; border: 0; box-shadow: none; width: min(620px, 100%); }\n.onb { text-align: left; }\n.onb h1 { text-align: center; font-size: 2rem; }\n.onb > .subtitle { text-align: center; margin-bottom: 18px; }\n@keyframes fade { from { opacity: 0; } }\n@keyframes rise { from { transform: translateY(24px); opacity: 0; } }\n\n#toast {\n  position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 30px); opacity: 0; z-index: 60;\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 10px 18px;\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); transition: all 0.25s ease; pointer-events: none; font-weight: 600; max-width: 90vw;\n}\n#toast.show { opacity: 1; transform: translate(-50%, 0); }\n#toast.ok { border-color: rgba(92, 219, 168, 0.5); }\n#toast.warn { border-color: rgba(255, 199, 89, 0.6); color: #ffe2a8; }\n\n/* ---------- Scrollbalken ---------- */\n::-webkit-scrollbar { width: 10px; height: 10px; }\n::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }\n::-webkit-scrollbar-track { background: transparent; }\n\n/* ---------- Mittlere Breite ---------- */\n@media (max-width: 1050px) {\n  .grid2, .grid2.wide-left, .grid3, .grid3.wide-mid { grid-template-columns: 1fr; }\n  .opts { grid-template-columns: 1fr; }\n}\n\n/* =====================================================================\n   NEU: Querformat, Laufband, Tabellen, Nachrichten, Anlegerprofil\n   ===================================================================== */\n\n/* ---------- Logo ---------- */\n.mono-logo { font-weight: 800; font-size: 0.95rem; letter-spacing: 0.02em; color: #fff; }\n.brand-icon.big .mono-logo { font-size: 1.6rem; }\n.brand-name { letter-spacing: -0.01em; }\n\n/* ---------- Laufband mit Live-Kursen ---------- */\n#ticker {\n  position: sticky; top: 50px; z-index: 4; height: 34px; overflow: hidden; white-space: nowrap;\n  background: rgba(10, 12, 18, 0.9); border-bottom: 1px solid var(--card-border); font-size: 0.82rem;\n  mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);\n}\n.ticker-track { display: inline-flex; gap: 34px; padding: 8px 0; animation: ticker 70s linear infinite; }\n#ticker:hover .ticker-track { animation-play-state: paused; }\n.tick { font-variant-numeric: tabular-nums; color: var(--text2); }\n.tick b { color: var(--text); margin-right: 4px; }\n@keyframes ticker { to { transform: translateX(-50%); } }\n\n/* ---------- Diagramme: Maus-Info ---------- */\n.chart-wrap { position: relative; }\n.chart .cross { stroke: rgba(255, 255, 255, 0.35); stroke-width: 1; stroke-dasharray: 3 3; }\n.chart .cross-dot { stroke: var(--bg-top); stroke-width: 2; }\n.chart-tip {\n  position: absolute; top: 6px; left: 0; transform: translateX(14px); pointer-events: none; opacity: 0;\n  background: rgba(16, 19, 28, 0.96); border: 1px solid var(--card-border); border-radius: 10px; padding: 8px 10px;\n  font-size: 0.8rem; min-width: 170px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); transition: opacity 0.1s; z-index: 3;\n}\n.chart-tip.on { opacity: 1; }\n.chart-tip.flip { transform: translateX(calc(-100% - 14px)); }\n.tip-h { color: var(--text3); margin-bottom: 4px; }\n.tip-row { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: center; padding: 1px 0; }\n.tip-row i { width: 8px; height: 8px; border-radius: 2px; }\n.tip-row b { font-variant-numeric: tabular-nums; }\n.chart-foot { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 0.88rem; }\n.chart-foot .toggle-row { padding: 0; gap: 10px; font-size: 0.85rem; color: var(--text2); }\n.card-head .trailing .segmented button { padding: 4px 10px; font-size: 0.8rem; }\n.price-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\n\n/* ---------- Depot-Heatmap ---------- */\n.heatmap { display: flex; flex-wrap: wrap; gap: 6px; }\n.hm {\n  border: 0; border-radius: 10px; min-height: 74px; padding: 10px; cursor: pointer; text-align: left;\n  display: flex; flex-direction: column; justify-content: space-between; color: #fff;\n}\n.hm b { font-size: 0.95rem; }\n.hm span { font-variant-numeric: tabular-nums; font-weight: 650; }\n.hm small { opacity: 0.75; font-size: 0.72rem; }\n.hm:hover { filter: brightness(1.15); }\n\n/* ---------- Positions-Tabelle ---------- */\n.table-wrap { overflow-x: auto; margin: 0 -4px; }\n.ptable { width: 100%; border-collapse: collapse; font-size: 0.9rem; font-variant-numeric: tabular-nums; }\n.ptable th { text-align: left; font-weight: 600; color: var(--text3); font-size: 0.78rem; padding: 0 8px 8px; white-space: nowrap; border-bottom: 1px solid var(--card-border); }\n.ptable th.r, .ptable td.r { text-align: right; }\n.th { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 2px 0; }\n.th.on, .th:hover { color: var(--text); }\n.ptable td { padding: 9px 8px; border-bottom: 1px solid var(--card-border); white-space: nowrap; }\n.ptable td small { display: block; color: var(--text3); font-size: 0.74rem; margin-left: 18px; }\n.ptable tr.click { cursor: pointer; }\n.ptable tr.click:hover td { background: rgba(255, 255, 255, 0.025); }\n.ptable tfoot td { border-bottom: 0; padding-top: 12px; }\n.ptable .spark { width: 90px; height: 26px; vertical-align: middle; }\n.wbar { display: inline-block; width: 46px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.08); margin-right: 8px; vertical-align: middle; overflow: hidden; }\n.wbar > div { height: 100%; background: var(--accent); }\n\n/* ---------- Kennzahlen, Rebalancing, Korrelation, Sparpläne ---------- */\n.metric { padding: 7px 0; border-bottom: 1px solid var(--card-border); }\n.metric:last-child { border-bottom: 0; }\n.metric .row { padding: 0; }\n.rebal { padding: 6px 0; }\n.rebal .row { padding: 0 0 4px; font-size: 0.9rem; }\n.dual { position: relative; height: 8px; background: rgba(255, 255, 255, 0.06); border-radius: 4px; }\n.dual .now { height: 100%; border-radius: 4px; opacity: 0.9; }\n.goalmark { position: absolute; top: -4px; width: 2px; height: 16px; background: #fff; border-radius: 1px; box-shadow: 0 0 6px rgba(255, 255, 255, 0.6); }\n.corr { display: grid; gap: 3px; font-size: 0.75rem; margin-bottom: 8px; }\n.corr-h { color: var(--text3); text-align: center; align-self: end; padding-bottom: 2px; }\n.corr-h.left { text-align: left; align-self: center; }\n.corr-c { border-radius: 6px; text-align: center; padding: 9px 0; font-variant-numeric: tabular-nums; color: #fff; }\n.input.mini { width: 84px; min-width: 0; flex: none; padding: 6px 8px; text-align: right; }\n.plan { border-bottom: 1px solid var(--card-border); }\n.plan .right { display: flex; align-items: center; gap: 6px; }\n\n/* ---------- Nachrichten ---------- */\n.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; position: sticky; top: 96px; z-index: 3; }\n.toolbar .search { flex: 1; min-width: 200px; width: auto; }\n.toolbar .btn .ic { width: 16px; height: 16px; vertical-align: -3px; }\n.news-status { width: 100%; font-size: 0.82rem; color: var(--text2); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.live-pill { background: rgba(61, 220, 151, 0.15); color: var(--green); border: 1px solid rgba(61, 220, 151, 0.4); border-radius: 999px; padding: 1px 8px; font-size: 0.68rem; font-weight: 800; letter-spacing: 0.06em; }\n.badge-demo { background: rgba(255, 199, 89, 0.12); color: var(--yellow); border-radius: 999px; padding: 1px 8px; font-size: 0.68rem; font-weight: 800; }\n.news-card { background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }\n.news-card:hover { border-color: rgba(91, 140, 255, 0.35); }\n.news-meta { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text2); flex-wrap: wrap; }\n.news-meta > i { width: 8px; height: 8px; border-radius: 50%; flex: none; }\n.news-title { font-size: 1.08rem; font-weight: 650; margin: 8px 0 4px; line-height: 1.35; }\n.news-title a, .news a { color: var(--text); text-decoration: none; }\n.news-title a:hover, .news a:hover { color: var(--sky); text-decoration: underline; }\n.news-sum { color: var(--text2); font-size: 0.92rem; }\n.news-mean { font-size: 0.88rem; color: var(--text2); background: rgba(184, 173, 255, 0.06); border-radius: 10px; padding: 8px 10px; margin-top: 8px; }\n.affects { font-size: 0.82rem; color: var(--text2); margin-top: 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.pill { background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 2px 9px; font-size: 0.74rem; color: var(--text2); }\n.pill.en { color: var(--sky); }\n.pill.topic { cursor: pointer; font: inherit; font-size: 0.74rem; }\n.pill.topic:hover { color: var(--text); border-color: var(--purple); }\n.mood-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin: 4px 0 8px; background: rgba(255, 255, 255, 0.06); }\n.mood-bar .g { background: var(--green); } .mood-bar .n { background: var(--gray); opacity: 0.5; } .mood-bar .r { background: var(--red); }\n.topic-row { display: grid; grid-template-columns: 1fr 90px 26px; align-items: center; gap: 8px; width: 100%; background: none; border: 0; padding: 5px 4px; border-radius: 8px; cursor: pointer; font-size: 0.88rem; text-align: left; }\n.topic-row:hover, .topic-row.on { background: rgba(140, 94, 245, 0.14); }\n.topic-row b { text-align: right; font-variant-numeric: tabular-nums; }\n.tbar { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }\n.tbar > div { height: 100%; background: var(--accent); }\n\n/* ---------- Anlegerprofil ---------- */\n.quiz { padding: 22px; }\n.quiz-top { display: flex; align-items: center; gap: 8px; }\n.quiz-q { font-size: 1.5rem; line-height: 1.3; margin: 18px 0 14px; }\n.opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }\n.opt {\n  display: flex; align-items: center; gap: 12px; text-align: left; background: var(--card-raised); border: 1px solid var(--card-border);\n  border-radius: 14px; padding: 14px; cursor: pointer; font-size: 0.98rem; transition: border-color 0.15s, transform 0.08s;\n}\n.opt:hover { border-color: var(--purple); }\n.opt:active { transform: scale(0.98); }\n.opt.on { border-color: var(--purple); background: rgba(140, 94, 245, 0.2); }\n.opt-k { width: 28px; height: 28px; border-radius: 8px; background: rgba(255, 255, 255, 0.07); display: grid; place-items: center; font-weight: 800; flex: none; font-size: 0.85rem; }\n.opt.on .opt-k { background: var(--accent); }\n.intro-psy { display: flex; gap: 20px; align-items: flex-start; }\n.big-emoji { font-size: 4rem; line-height: 1; }\n.radar { width: 100%; max-width: 420px; display: block; margin: 0 auto; }\n.radar-ring { fill: none; stroke: rgba(255, 255, 255, 0.08); }\n.radar-area { fill: rgba(140, 94, 245, 0.35); stroke: var(--purple); stroke-width: 2; }\n.radar-dot { fill: var(--lavender); }\n.radar-label { fill: var(--text2); font-size: 14px; }\n.type-card .card-head h3 { font-size: 1.3rem; }\n.kv { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; border-bottom: 1px solid var(--card-border); }\n.kv span { font-size: 0.8rem; color: var(--text2); }\n.scroll-card { max-height: 440px; overflow-y: auto; }\n.rscale { display: grid; grid-template-columns: 90px 1fr 34px; align-items: center; gap: 10px; margin: 8px 0; font-size: 0.88rem; }\n.rtrack { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }\n.rfill { height: 100%; border-radius: 5px; }\n.rscale b { text-align: right; }\n.lambda { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }\n.lambda-v { font-size: 2.4rem; font-weight: 800; background: var(--accent); -webkit-background-clip: text; background-clip: text; color: transparent; min-width: 70px; }\n.bias { background: rgba(255, 199, 89, 0.05); border: 1px solid rgba(255, 199, 89, 0.18); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }\n.bias .btn { margin-top: 4px; }\n.rule { border-bottom: 1px solid var(--card-border); font-size: 0.92rem; }\n\n/* ---------- Hinweis im Hochformat ---------- */\n#rotate-hint { display: none; }\n@media (orientation: portrait) {\n  #rotate-hint {\n    display: flex; align-items: center; gap: 8px; position: fixed; left: 12px; right: 12px; top: 12px; z-index: 70;\n    background: rgba(140, 94, 245, 0.95); color: #fff; border-radius: 12px; padding: 10px 12px; font-size: 0.88rem;\n    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);\n  }\n  #rotate-hint span { font-size: 1.3rem; }\n  #rotate-hint button { margin-left: auto; background: none; border: 0; color: #fff; font-size: 1.1rem; cursor: pointer; }\n}\n\n/* ---------- Querformat: mittlere Breite → schmale Seitenleiste mit Symbolen ---------- */\n@media (max-width: 1360px) and (min-width: 761px) {\n  :root { --sidebar: 76px; }\n  #sidebar { padding: 12px 8px; align-items: center; }\n  .brand { padding: 4px 0 10px; }\n  .brand-text, .side-group, .side-text, .side-footer { display: none; }\n  .side-item { justify-content: center; padding: 9px; width: 52px; }\n  .side-icon .ic { width: 22px; height: 22px; }\n  .tiles.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@media (max-width: 1200px) {\n  .grid3, .grid3.wide-mid { grid-template-columns: 1fr 1fr; }\n  .grid-main { grid-template-columns: 1fr; }\n  .rail { position: static; }\n}\n\n/* ---------- Schmales Fenster: wie iPhone (Reiterleiste unten) ---------- */\n@media (max-width: 760px) {\n  #app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }\n  #sidebar {\n    position: fixed; inset: 0; z-index: 20; width: 100%; transform: translateX(-100%); padding-bottom: 84px;\n    transition: transform 0.25s ease; border-right: 0;\n  }\n  body.menu-open #sidebar { transform: none; }\n  #screen { padding: 4px 16px 30px; }\n  h1 { font-size: 1.8rem; }\n  .nav-menu { display: inline-flex; }\n  #tabbar {\n    display: grid; grid-template-columns: repeat(5, 1fr); z-index: 25;\n    background: var(--glass); backdrop-filter: blur(18px); border-top: 1px solid var(--card-border);\n    padding: 6px 4px 8px;\n  }\n  #tabbar button { background: none; border: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 0.68rem; color: var(--text3); cursor: pointer; }\n  #tabbar button .ic { width: 24px; height: 24px; }\n  #tabbar button.on { color: var(--sky); }\n  .list-row .spark, .list-row .chg { display: none; }\n  .tiles, .tiles.six { grid-template-columns: 1fr 1fr; }\n  .tile-value { font-size: 1.15rem; }\n  #ticker { top: 50px; }\n  .toolbar, .rail { position: static; }\n  .intro-psy { flex-direction: column; }\n}\n";
 // INVESTMIND_CSS_END

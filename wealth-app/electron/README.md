@@ -1,13 +1,15 @@
-# InvestMind – Electron-Version (Desktop-App für Windows und Mac)
+# Corporate State – Electron-Version (Desktop-App für Windows und Mac)
 
-Dieselbe App wie in Swift Playgrounds, als Desktop-Programm mit **Electron**. Startest du sie
+> Früher hieß die App **InvestMind**. Deine alten Daten werden beim ersten Start automatisch übernommen.
+
+Die App als Desktop-Programm mit **Electron**, im **Dunkelmodus** und fürs **Querformat** gebaut (Fenster 1440 × 900). Startest du sie
 im Terminal von VS Code mit `npm start`, öffnet sich ein App-Fenster, das wie die iPad-Vorschau
 in Swift Playgrounds aussieht. Im Terminal erscheinen dabei die Meldungen der App, so wie in der
 Konsole von Swift Playgrounds.
 
 ## Welcher Code gehört in welche Datei?
 
-Lege einen Ordner `investmind-electron` an und darin **genau diese 7 Dateien** (Namen exakt so,
+Lege einen Ordner `corporate-state` an und darin **genau diese 7 Dateien** (Namen exakt so,
 alles kleingeschrieben). Ganz oben in jeder Datei steht „DATEI x von 7“. So siehst du sofort,
 ob der richtige Code im richtigen Fenster ist.
 
@@ -22,7 +24,7 @@ ob der richtige Code im richtigen Fenster ist.
 | 7   | `styles.css`   | Aussehen (Farben wie in der Swift-App)                    |
 
 ```
-investmind-electron/
+corporate-state/
 ├── package.json
 ├── main.js
 ├── preload.js
@@ -38,7 +40,7 @@ investmind-electron/
 
 1. **Node.js installieren:** https://nodejs.org → Version „LTS“ herunterladen und installieren.
    Danach VS Code einmal neu starten.
-2. In VS Code **Datei → Ordner öffnen…** → den Ordner `investmind-electron` wählen.
+2. In VS Code **Datei → Ordner öffnen…** → den Ordner `corporate-state` wählen.
 3. **Terminal öffnen:** Menü **Terminal → Neues Terminal**.
 4. Einmalig eingeben (lädt Electron herunter, dauert 1–2 Minuten):
    ```
@@ -48,13 +50,14 @@ investmind-electron/
    ```
    npm start
    ```
-   Das InvestMind-Fenster öffnet sich. Im Terminal siehst du zum Beispiel:
+   Das Corporate-State-Fenster öffnet sich. Im Terminal siehst du zum Beispiel:
    ```
-     ◆ InvestMind  –  Lernen · Simulieren · Investieren
+     ◆ Corporate State  –  Lernen · Simulieren · Investieren
      ───────────────────────────────────────────────
    [20:01:12] Starte App …
-   [20:01:13] App-Fenster ist offen (1194 × 834, wie die iPad-Vorschau).
-   [20:01:13] App: InvestMind bereit – 17 Assets, 6 Kurse geladen.
+   [20:01:13] App-Fenster ist offen (1440 × 900, Querformat, Dunkelmodus).
+   [20:01:13] App: Corporate State bereit – 17 Assets, 6 Kurse, 20 Profil-Fragen geladen.
+   [20:01:14] Nachrichten geladen: 87 Meldungen aus 5 von 5 Quellen.
    [20:01:20] App: Seite geöffnet: Simulator
    ```
 6. **Beenden:** Fenster schließen oder im Terminal `Strg + C` drücken.
@@ -63,10 +66,42 @@ investmind-electron/
 
 - Wenn etwas schiefgeht, steht im Terminal eine Zeile mit **FEHLER: …** samt Datei und Zeilennummer.
   Ein Screenshot davon genügt, um den Fehler zu finden.
-- Ziehst du das Fenster schmal, wechselt die App zur iPhone-Ansicht mit Reiterleiste unten.
+- Die App ist fürs Querformat gebaut. Unter 1360 Pixel Breite wird die Seitenleiste zur Symbolleiste,
+  unter 760 Pixel wechselt sie zur Handy-Ansicht mit Reiterleiste unten. Im Hochformat erscheint ein Hinweis.
 - Mit `Strg + Umschalt + I` (Mac: `Cmd + Alt + I`) öffnest du die Entwicklerwerkzeuge.
-- Deine Daten liegen lokal in `investmind-daten.json` im App-Datenordner. Der genaue Pfad steht
+- Deine Daten liegen lokal in `corporate-state-daten.json` im App-Datenordner „Corporate State“. Der genaue Pfad steht
   unter *Einstellungen* und beim Start im Terminal.
 - Öffnest du `index.html` ohne Electron direkt im Browser, läuft die App auch, speichert dann aber
   im Browser.
-- Alle Kurse, Nachrichten und Kennzahlen sind **Demodaten**. Das ist keine Anlageberatung.
+- Kurse, Depot und Kennzahlen sind **Demodaten**. Die **Nachrichten sind echt**. Das ist keine Anlageberatung.
+
+## Was ist neu?
+
+| Bereich | Neu |
+|---|---|
+| Design | Dunkelmodus „Schwarz“ (oder „Nachtblau“ in den Einstellungen), Querformat, Laufband mit Live-Kursen |
+| Portfolio-Management | sortierbare Positions-Tabelle, Risiko-Kennzahlen (Sharpe, Sortino, Drawdown, Value at Risk), Ist-/Ziel-Aufteilung mit Rebalancing, Korrelations-Matrix, Erträge je Position, Sparpläne, Umsätze filtern und als CSV exportieren |
+| Nachrichten | echte Meldungen aus Deutschland und weltweit, Filter (Deutschland / Weltweit / Mein Depot), Suche, Themen-Radar, Stimmung, „Was bedeutet das für mich?“ und wie viel deines Depots betroffen ist |
+| Diagramme | Maus-Info (Tooltip) mit Datum und Werten, Zeitraum 1M/3M/6M/1J, Vergleich mit Welt-ETF, gleitende Durchschnitte, Histogramm, Drawdown, Monatsrenditen, gestapelte Flächen, Depot-Heatmap, Netzdiagramm |
+| Anlegerprofil | 20 Fragen zur Anlegerpsychologie: 8 Dimensionen, Anlegertyp, Verlustaversion λ, Denkfallen mit Gegenmittel, Abgleich Selbstbild – Messung – Depot, Verhaltensanalyse, Krisenplan, eigene Regeln |
+
+## Nachrichten-API (kostenlos)
+
+Die Nachrichten holt **main.js** (der Hauptprozess), nicht das Fenster. Das ist sicherer und umgeht
+die Sperre, die Webseiten den Zugriff auf fremde Server verbietet (CORS). Der Weg:
+`app.js` → `preload.js` (`nachrichten()`) → `main.js` (`news:laden`) → Internet → zurück.
+
+| Quelle | Region | Anmeldung |
+|---|---|---|
+| tagesschau.de API (Ressort Wirtschaft) | Deutschland | keine |
+| Google News RSS „Börse / DAX / Aktien“ | Deutschland | keine |
+| Google News RSS „Wall Street / Weltbörsen / Notenbank“ | weltweit (deutsch) | keine |
+| CNBC Markets RSS | weltweit (englisch) | keine |
+| MarketWatch Top Stories RSS | weltweit (englisch) | keine |
+| Finnhub Market News (optional) | weltweit | kostenloser Schlüssel von finnhub.io, in *Einstellungen* eintragen |
+
+- Neu geladen wird beim Start, alle 10 Minuten und über „Aktualisieren“.
+- Ist keine Quelle erreichbar (offline), zeigt die App Demo-Nachrichten und sagt das deutlich.
+- Welche Quelle funktioniert, steht in der Seitenleiste der Nachrichten-Seite und im Terminal.
+- Bitte die Nutzungsbedingungen der Quellen beachten: Für eine App, die du verkaufst, brauchst du
+  eine kommerzielle Lizenz (z. B. von einem Nachrichten-Anbieter). Für Lernen und privaten Gebrauch passt es so.

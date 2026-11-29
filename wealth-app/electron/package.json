@@ -1,8 +1,8 @@
 {
-  "name": "investmind",
-  "productName": "InvestMind",
-  "version": "0.1.0",
-  "description": "InvestMind – Lernen, Simulieren, Investieren (Desktop-Version mit Electron, Demodaten)",
+  "name": "corporate-state",
+  "productName": "Corporate State",
+  "version": "0.2.0",
+  "description": "Corporate State – Lernen, Simulieren, Investieren (Desktop-Version mit Electron, Demodaten + echte Nachrichten)",
   "main": "main.js",
   "type": "commonjs",
   "private": true,

@@ -6,7 +6,7 @@
    ===================================================================== */
 "use strict";
 
-const APP_NAME = "InvestMind";
+const APP_NAME = "Corporate State";
 const APP_CLAIM = "Lernen · Simulieren · Investieren";
 
 // ---------------------------------------------------------------------
@@ -15,7 +15,7 @@ const APP_CLAIM = "Lernen · Simulieren · Investieren";
 const C = {
   blue: "#4d7dff", purple: "#8c5ef5", lavender: "#b8adff", sky: "#73bfff",
   gray: "#8c96b3", text: "#ffffff", text2: "#a8b3d4", text3: "#7a85a8",
-  green: "#5cdba8", red: "#ff7380", yellow: "#ffc759", card: "#161d42", card2: "#1f2654",
+  green: "#5cdba8", red: "#ff7380", yellow: "#ffc759", card: "#10131c", card2: "#171b27",
 };
 
 const CLASS_COLORS = {
@@ -773,6 +773,267 @@ function tournament(game, rounds) {
 }
 
 // ---------------------------------------------------------------------
+// Portfolio-Analyse: Kennzahlen aus der Kursreihe
+// ---------------------------------------------------------------------
+function mean(a) { return a.length ? a.reduce((s, v) => s + v, 0) / a.length : 0; }
+function stdev(a) {
+  if (a.length < 2) return 0;
+  const m = mean(a);
+  return Math.sqrt(a.reduce((s, v) => s + (v - m) * (v - m), 0) / (a.length - 1));
+}
+function dailyReturns(values) {
+  const out = [];
+  for (let i = 1; i < values.length; i++) out.push(values[i - 1] > 0 ? values[i] / values[i - 1] - 1 : 0);
+  return out;
+}
+function pearson(a, b) {
+  const n = Math.min(a.length, b.length);
+  if (n < 3) return 0;
+  const ma = mean(a.slice(0, n)), mb = mean(b.slice(0, n));
+  let num = 0, da = 0, db = 0;
+  for (let i = 0; i < n; i++) { num += (a[i] - ma) * (b[i] - mb); da += (a[i] - ma) ** 2; db += (b[i] - mb) ** 2; }
+  return da > 0 && db > 0 ? num / Math.sqrt(da * db) : 0;
+}
+/** Abstand zum bisherigen Höchststand (0 = Hoch, −0,2 = 20 % darunter) */
+function drawdownSeries(values) {
+  let peak = -Infinity;
+  return values.map((v) => { peak = Math.max(peak, v); return peak > 0 ? v / peak - 1 : 0; });
+}
+function sma(values, n) {
+  const out = [];
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= n) sum -= values[i - n];
+    if (i >= n - 1) out.push(sum / n);
+  }
+  return out;
+}
+/** Rendite je Monat: die 365 Tageswerte werden in 12 gleich lange Stücke geteilt */
+function monthlyReturns(values, months = 12) {
+  const out = [];
+  const step = (values.length - 1) / months;
+  for (let m = 0; m < months; m++) {
+    const a = values[Math.round(m * step)], b = values[Math.round((m + 1) * step)];
+    out.push(a > 0 ? b / a - 1 : 0);
+  }
+  return out;
+}
+/** Risiko-Kennzahlen: Schwankung, Sharpe, Sortino, größter Rückgang, Value at Risk */
+function riskMetrics(values, rf = 0.02) {
+  const r = dailyReturns(values);
+  const vol = stdev(r) * Math.sqrt(365);
+  const ret = values[0] > 0 ? values[values.length - 1] / values[0] - 1 : 0;
+  const down = r.filter((x) => x < 0);
+  const downVol = Math.sqrt(down.reduce((s, x) => s + x * x, 0) / Math.max(r.length, 1)) * Math.sqrt(365);
+  const sorted = r.slice().sort((a, b) => a - b);
+  const var95d = -percentile(sorted, 0.05);
+  return {
+    ret, vol,
+    sharpe: vol > 0 ? (ret - rf) / vol : 0,
+    sortino: downVol > 0 ? (ret - rf) / downVol : 0,
+    mdd: Math.min(0, ...drawdownSeries(values)),
+    var95m: var95d * Math.sqrt(30),
+    best: Math.max(...r), worst: Math.min(...r),
+    upDays: r.filter((x) => x > 0).length / Math.max(r.length, 1),
+  };
+}
+/** Konzentration: Herfindahl-Index und "effektive Anzahl" Positionen */
+function concentration(weights) {
+  const hhi = weights.reduce((s, w) => s + w * w, 0);
+  return { hhi, effective: hhi > 0 ? 1 / hhi : 0 };
+}
+
+// Zielaufteilung nach Risikobereitschaft (Lernbeispiel)
+function defaultTargets(risk) {
+  if (risk <= 2) return { "Anleihen": 0.45, "Aktien & ETFs": 0.25, "Cash": 0.15, "Rohstoffe": 0.10, "Immobilien": 0.05 };
+  if (risk <= 5) return { "Aktien & ETFs": 0.50, "Anleihen": 0.15, "Immobilien": 0.15, "Rohstoffe": 0.08, "Alternative": 0.07, "Cash": 0.05 };
+  return { "Aktien & ETFs": 0.55, "Immobilien": 0.12, "Krypto": 0.10, "Alternative": 0.10, "Rohstoffe": 0.08, "Cash": 0.05 };
+}
+// Welches Asset kauft das Rebalancing, wenn in einer Klasse noch nichts liegt?
+const CLASS_DEFAULT_ASSET = {
+  "Aktien & ETFs": "world-etf", "Anleihen": "gov-bond", "Immobilien": "reit-res", "Rohstoffe": "gold",
+  "Alternative": "infra", "Krypto": "btc",
+};
+const ASSET_CLASSES = ["Aktien & ETFs", "Anleihen", "Immobilien", "Rohstoffe", "Alternative", "Krypto", "Cash"];
+
+// ---------------------------------------------------------------------
+// Nachrichten verstehen: Themen, Stimmung, betroffene Anlagen
+// ---------------------------------------------------------------------
+const NEWS_TOPICS = [
+  { key: "zinsen", label: "Zinsen & Notenbanken", re: /\b(EZB|Fed|Notenbank|Leitzins|Zinsen?|Zinssenkung|Zinserhöhung|Lagarde|Powell|interest rates?|rate cuts?|rate hikes?|central bank|Federal Reserve|ECB)\b/i,
+    classes: ["Anleihen", "Immobilien", "Cash"], meaning: "Zinsentscheidungen bewegen Anleihen, Immobilien und Tagesgeld. Sinkende Zinsen stützen meist Anleihen- und Immobilienkurse, steigende machen Tagesgeld attraktiver." },
+  { key: "inflation", label: "Inflation", re: /(Inflation|Verbraucherpreise|Teuerung|\bCPI\b|consumer prices)/i,
+    classes: ["Anleihen", "Rohstoffe", "Cash"], meaning: "Inflation frisst Kaufkraft: Bargeld verliert real an Wert, Sachwerte wie Aktien oder Rohstoffe schützen oft besser." },
+  { key: "dax", label: "DAX & deutsche Aktien", re: /\b(DAX|MDAX|SDAX|TecDAX|Xetra|Frankfurter Börse|deutsche Aktien|Siemens|SAP|Allianz|Mercedes|BMW|Volkswagen|BASF|Deutsche Bank|Rheinmetall)\b/i,
+    assets: ["world-etf"], meaning: "Deutsche Aktien sind nur ein kleiner Teil eines Welt-ETFs (rund 2 %). Einzelne DAX-Bewegungen wirken bei breiter Streuung abgeschwächt." },
+  { key: "usa", label: "US-Börsen", re: /(Wall Street|S&P ?500|Dow Jones|Nasdaq|US-Börsen|US-Aktien|US stocks|stocks|equities|stock market)/i,
+    assets: ["usa500", "world-etf"], meaning: "US-Aktien machen rund 70 % eines Welt-ETFs aus. Was an der Wall Street passiert, spürst du in fast jedem Aktien-ETF." },
+  { key: "tech", label: "Tech & KI", re: /\b(KI|künstliche[rn]? Intelligenz|AI|Nvidia|Apple|Microsoft|Alphabet|Google|Amazon|Meta|Tesla|Chips?|Halbleiter|semiconductors?|tech)\b/i,
+    assets: ["usa500", "world-etf"], meaning: "Große Tech-Konzerne haben ein hohes Gewicht in US- und Welt-ETFs. Ihre Kurse bewegen den Gesamtmarkt spürbar." },
+  { key: "krypto", label: "Krypto", re: /(Bitcoin|Krypto|Ethereum|\bcrypto|\bBTC\b|\bEther\b|Stablecoin)/i,
+    assets: ["btc", "eth"], meaning: "Kryptowährungen schwanken extrem. Schlagzeilen lösen oft schnelle Kaufwellen oder Panikverkäufe aus – hier hilft ein fester Plan." },
+  { key: "gold", label: "Gold & Edelmetalle", re: /(\bGold|Silber|Edelmetall|precious metals?)/i,
+    assets: ["gold"], meaning: "Gold gilt als Krisenschutz. Es steigt oft bei Unsicherheit, zahlt aber keine Zinsen oder Dividenden." },
+  { key: "oel", label: "Öl & Energie", re: /(Ölpreis|\bÖl\b|Brent|OPEC|\bWTI\b|\boil\b|crude|Gaspreis|Erdgas|natural gas)/i,
+    assets: ["oil"], meaning: "Der Ölpreis beeinflusst Inflation, Transportkosten und Unternehmensgewinne – und damit fast alle Märkte." },
+  { key: "energie", label: "Erneuerbare", re: /(Windkraft|Windpark|Solar|erneuerbar|Energiewende|Wasserstoff|renewable|clean energy|wind power)/i,
+    assets: ["clean", "infra"], meaning: "Nachrichten zur Energiewende betreffen Clean-Energy-Aktien und Infrastruktur wie Windparks direkt." },
+  { key: "immo", label: "Immobilien", re: /(Immobilie|Wohnungsmarkt|Wohnungsbau|Mieten|Bauzinsen|Hauspreise|Baugenehmigung|real estate|housing|Vonovia)/i,
+    classes: ["Immobilien"], meaning: "Immobilienpreise hängen stark von Zinsen und Nachfrage ab. Steigende Bauzinsen drücken meist die Bewertungen." },
+  { key: "konjunktur", label: "Konjunktur", re: /(Konjunktur|Rezession|\bBIP\b|Wirtschaftswachstum|ifo|Arbeitsmarkt|Arbeitslos|Einkaufsmanager|recession|\bGDP\b|jobs report|payrolls|economy)/i,
+    classes: ["Aktien & ETFs"], meaning: "Konjunkturdaten zeigen, wie gut die Wirtschaft läuft. Gute Daten stützen Aktien, schwache erhöhen die Chance auf Zinssenkungen." },
+  { key: "rohstoffe", label: "Rohstoffe", re: /(Weizen|Kupfer|Rohstoff|Agrar|wheat|copper|commodit)/i,
+    assets: ["wheat", "copper"], meaning: "Rohstoffpreise reagieren auf Wetter, Kriege und Nachfrage aus China – stark schwankend, aber kaum mit Aktien verbunden." },
+  { key: "anleihen", label: "Anleihen", re: /(Anleihe|Bundesanleihe|\bBunds?\b|Staatsanleihe|Rendite zehnjähriger|\bbonds?\b|Treasur|yields?)/i,
+    classes: ["Anleihen"], meaning: "Steigen die Renditen neuer Anleihen, fallen die Kurse bestehender Anleihen – und umgekehrt." },
+  { key: "handel", label: "Handel & Politik", re: /(Zoll|Zölle|Handelsstreit|Handelskrieg|Sanktion|Wahl|Regierung|tariffs?|trade war|sanctions?|election)/i,
+    classes: ["Aktien & ETFs", "Rohstoffe"], meaning: "Politik und Zölle verändern Lieferketten und Gewinne. Breit gestreute Depots federn einzelne Länder-Risiken ab." },
+];
+const NEWS_POS = /(steig|Rekord|Höchst|Gewinn|\bPlus\b|erhol|Rally|zieht an|legt zu|übertr|optimis|Aufschwung|Aufwind|stark|surge|rall(y|ies)|gains?|jumps?|record|beats?|soars?|rises?|climbs?|boost|higher|upgrade)/gi;
+const NEWS_NEG = /(fällt|fallen|sinkt|Verlust|Minus|Absturz|stürzt|Einbruch|bricht ein|Krise|Rezession|Angst|Sorge|schwach|Pleite|Insolvenz|Warnung|Crash|Ausverkauf|plunge|slump|falls?|drops?|loss|tumbles?|fears?|crisis|warns?|lower|downgrade|sell-?off|cuts? jobs)/gi;
+
+function newsSentiment(text) {
+  const pos = (String(text).match(NEWS_POS) || []).length;
+  const neg = (String(text).match(NEWS_NEG) || []).length;
+  return pos > neg ? "+" : neg > pos ? "-" : "=";
+}
+/** Ordnet eine Meldung Themen zu und prüft, welche Positionen im Depot betroffen sind. */
+function analyzeNews(item, state) {
+  const text = `${item.title} ${item.summary || ""}`;
+  const topics = NEWS_TOPICS.filter((t) => t.re.test(text));
+  const ids = new Set();
+  for (const t of topics) {
+    for (const id of t.assets || []) ids.add(id);
+    for (const cls of t.classes || []) {
+      for (const a of Object.values(state.assets)) if (a.cls === cls) ids.add(a.id);
+    }
+  }
+  const total = Math.max(state.total(), 1);
+  const affected = [...ids].filter((id) => id === "cash" ? state.data.cash > 0 : state.data.holdings[id])
+    .map((id) => ({ id, name: state.assets[id].name, share: (id === "cash" ? state.data.cash : state.holdingValue(id)) / total }))
+    .sort((a, b) => b.share - a.share);
+  const exposure = affected.reduce((s, x) => s + x.share, 0);
+  return { topics, sentiment: newsSentiment(text), affected, exposure,
+    meaning: topics.length ? topics[0].meaning : "Allgemeine Wirtschaftsmeldung. Frag dich: Ändert das etwas an meinem langfristigen Plan? Meist lautet die Antwort Nein." };
+}
+
+// ---------------------------------------------------------------------
+// Anlegerpsychologie: Fragebogen, Denkfallen, Anlegertyp
+// ---------------------------------------------------------------------
+const PSYCH_DIMS = {
+  risk: { name: "Risikotoleranz", text: "Wie viel Schwankung du aushältst, um Chancen zu nutzen." },
+  calm: { name: "Verlust-Gelassenheit", text: "Wie stark Verluste dich schmerzen (Verlustaversion)." },
+  emo: { name: "Emotionale Stabilität", text: "Wie ruhig du in Krisen und bei Kursstürzen bleibst." },
+  patience: { name: "Geduld", text: "Ob du später mehr bekommen willst statt sofort weniger." },
+  indep: { name: "Unabhängigkeit", text: "Ob du dich von Hype, Freunden und Social Media leiten lässt." },
+  calib: { name: "Realistische Selbsteinschätzung", text: "Ob du dein Können richtig einschätzt (Selbstüberschätzung)." },
+  disc: { name: "Disziplin", text: "Ob du nach Regeln entscheidest statt nach Gefühl oder alten Preisen." },
+  know: { name: "Finanzwissen", text: "Zinseszins, Inflation, Streuung – die drei Grundfragen und mehr." },
+};
+
+const BIASES = {
+  loss: { name: "Verlustaversion", text: "Verluste schmerzen etwa doppelt so stark, wie gleich große Gewinne freuen (Kahneman & Tversky).", cure: "Denke in Jahren, nicht in Tagen. Schau dir im Simulator an, wie oft ein breites Depot nach Rückgängen wieder gestiegen ist.", go: "simulator" },
+  panic: { name: "Panikverkauf", text: "In Crashs verkaufen viele genau am Tiefpunkt – und verpassen die Erholung.", cure: "Schreibe heute deinen Krisenplan (unten). Er entscheidet für dich, wenn die Gefühle laut sind.", go: "profile" },
+  myopic: { name: "Kurzsichtigkeit", text: "Wer täglich ins Depot schaut, sieht ständig kleine Verluste und handelt öfter falsch.", cure: "Prüfe dein Depot einmal im Monat. Schalte Kurs-Benachrichtigungen ab.", go: "portfolio" },
+  present: { name: "Gegenwartsfalle", text: "Heute wiegt schwerer als morgen – deshalb wird Sparen oft verschoben.", cure: "Richte einen Sparplan ein, der automatisch am Monatsanfang läuft.", go: "portfolio" },
+  fomo: { name: "Herdentrieb / FOMO", text: "Die Angst, etwas zu verpassen, lässt dich kaufen, wenn die Preise schon hoch sind.", cure: "24-Stunden-Regel: Zwischen Idee und Kauf liegt mindestens ein Tag und ein Blick in den Simulator.", go: "news" },
+  overconf: { name: "Selbstüberschätzung", text: "Die meisten halten sich für überdurchschnittlich – mathematisch unmöglich. Folge: zu viel Handel, zu wenig Streuung.", cure: "Vergleiche deine Ideen mit einem einfachen Welt-ETF als Maßstab (Benchmark).", go: "portfolio" },
+  dispo: { name: "Dispositionseffekt", text: "Gewinner werden zu früh verkauft, Verlierer zu lange gehalten, um den Verlust nicht ‚wahr‘ zu machen.", cure: "Frag bei jeder Position: Würde ich sie heute zu diesem Preis neu kaufen?", go: "portfolio" },
+  anchor: { name: "Ankereffekt", text: "Ein alter Preis (z. B. dein Kaufkurs) wird zum Maßstab, obwohl er über den Wert nichts sagt.", cure: "Bewerte Anlagen nach Aussichten und Kennzahlen, nicht nach dem Kaufkurs.", go: "learn" },
+  mental: { name: "Mentale Buchführung", text: "Geld wird je nach Herkunft verschieden behandelt (‚Bonus-Geld darf ich verzocken‘).", cure: "Jeder Euro ist gleich viel wert. Plane Sonderzahlungen genauso wie dein Gehalt.", go: "goals" },
+  home: { name: "Heimatmarkt-Neigung", text: "Man investiert überwiegend im eigenen Land, weil es vertraut wirkt – das erhöht das Klumpenrisiko.", cure: "Deutschland ist nur rund 2 % der Weltbörsen. Ein Welt-ETF streut automatisch.", go: "simulator" },
+};
+
+// [id, Dimension, Frage, Erklärung, [[Antwort, Punkte 0–1, Denkfalle oder null], …]]
+const PSYCH_QUESTIONS = [
+  ["q-risk1", "risk", "Eine Anlage kann in einem Jahr +40 % oder −25 % bringen. Wie viel deines Ersparten steckst du hinein?", "Misst deine Risikobereitschaft mit konkreten Zahlen statt mit Gefühl.",
+    [["Gar nichts", 0, null], ["Etwa 5 %", 0.35, null], ["Etwa 20 %", 0.7, null], ["Mehr als die Hälfte", 1, "overconf"]]],
+  ["q-risk2", "risk", "Du hast 1.000 € gewonnen. Was wählst du?", "Gleicher oder höherer Erwartungswert, aber mehr Risiko – zeigt, wie sehr du Sicherheit schätzt.",
+    [["Sicher 1.000 € behalten", 0, null], ["50 % Chance auf 2.200 €, sonst 0 €", 0.6, null], ["20 % Chance auf 6.000 €, sonst 0 €", 1, null]]],
+  ["q-risk3", "risk", "Wie beschreiben dich Freunde beim Thema Geld?", "Selbstbild – wird mit deinen Antworten auf die Rechen-Fragen verglichen.",
+    [["Sicherheitsmensch", 0, null], ["Eher vorsichtig", 0.33, null], ["Bereit für Risiko, wenn ich es verstehe", 0.67, null], ["Abenteurer", 1, null]]],
+  ["q-loss1", "calm", "Münzwurf: Bei Kopf verlierst du 100 €. Ab welchem Gewinn bei Zahl spielst du mit?", "Klassischer Test der Verlustaversion. Ab 110 € wäre die Wette schon fair und lohnend.",
+    [["Ab 110 €", 1, null], ["Ab 150 €", 0.75, null], ["Ab 200 €", 0.5, "loss"], ["Ab 300 €", 0.25, "loss"], ["Ich spiele gar nicht", 0, "loss"]]],
+  ["q-loss2", "calm", "Deine Aktie liegt 20 % im Minus. Was fühlst du am ehesten?", "Zeigt, ob Verluste dein Handeln steuern.",
+    [["Ärger – ich will das Geld zurückholen", 0.15, "dispo"], ["Unruhe – ich schaue ständig nach", 0.35, "myopic"], ["Ich prüfe, ob der Kaufgrund noch stimmt", 0.9, null], ["Gelassenheit – Schwankungen waren eingeplant", 1, null]]],
+  ["q-emo1", "emo", "Dein Depot fällt in drei Wochen um 25 %. Was tust du?", "Der wichtigste Moment für Anleger: Wer jetzt verkauft, macht Buchverluste endgültig.",
+    [["Alles verkaufen, bevor es schlimmer wird", 0, "panic"], ["Einen Teil verkaufen", 0.35, "panic"], ["Nichts – abwarten", 0.8, null], ["Nach Plan nachkaufen", 1, null]]],
+  ["q-emo2", "emo", "Wie oft würdest du in dein Depot schauen?", "Häufiges Schauen verstärkt den Verlustschmerz (kurzsichtige Verlustaversion).",
+    [["Mehrmals am Tag", 0.1, "myopic"], ["Täglich", 0.35, "myopic"], ["Wöchentlich", 0.75, null], ["Monatlich oder seltener", 1, null]]],
+  ["q-pat1", "patience", "Was nimmst du: 100 € heute oder 110 € in einem Monat?", "10 % in einem Monat wären über 200 % im Jahr – warten lohnt sich hier fast immer.",
+    [["100 € heute", 0.1, "present"], ["110 € in einem Monat", 1, null]]],
+  ["q-pat2", "patience", "Und jetzt: 100 € in 11 Monaten oder 110 € in 12 Monaten?", "Gleicher Abstand wie eben. Wer eben ‚heute‘ und jetzt ‚12 Monate‘ wählt, zeigt die Gegenwartsfalle.",
+    [["100 € in 11 Monaten", 0.4, null], ["110 € in 12 Monaten", 1, null]]],
+  ["q-ind1", "indep", "Alle reden über eine Aktie, die sich verdreifacht hat. Du …", "Herdentrieb: Wenn alle davon reden, ist der größte Teil des Anstiegs oft schon vorbei.",
+    [["… kaufe sofort, bevor sie weiter steigt", 0, "fomo"], ["… kaufe eine kleine Position", 0.4, "fomo"], ["… recherchiere und warte meist ab", 0.85, null], ["… ignoriere sie, sie passt nicht zu meinem Plan", 1, null]]],
+  ["q-ind2", "indep", "Woher kommen deine Anlage-Ideen meistens?", "Quellen prägen Entscheidungen – Social Media belohnt Aufregung, nicht Qualität.",
+    [["Social Media und Freunde", 0.2, "fomo"], ["Nachrichten und Schlagzeilen", 0.5, null], ["Eigene Analyse", 0.8, null], ["Fester Plan, z. B. ETF-Sparplan", 1, null]]],
+  ["q-cal1", "calib", "Wie gut kannst du im Vergleich zu anderen Privatanlegern Aktien auswählen?", "Über 70 % halten sich für besser als den Durchschnitt.",
+    [["Deutlich besser", 0.1, "overconf"], ["Etwas besser", 0.4, "overconf"], ["Durchschnittlich", 0.85, null], ["Weiß ich ehrlich nicht", 1, null]]],
+  ["q-cal2", "calib", "Schätze: Wie viele aktiv gemanagte Aktienfonds schlagen über 15 Jahre ihren Vergleichsindex?", "Studien (z. B. S&P SPIVA) zeigen: nur rund jeder zehnte.",
+    [["Etwa 70 %", 0, "overconf"], ["Etwa 50 %", 0.3, null], ["Etwa 30 %", 0.6, null], ["Etwa 10 %", 1, null]]],
+  ["q-dis1", "disc", "Aktie A liegt 30 % im Plus, Aktie B 30 % im Minus. Du brauchst Geld. Was verkaufst du?", "Der Dispositionseffekt: Gewinne werden gern mitgenommen, Verluste ‚ausgesessen‘.",
+    [["A, den Gewinner", 0.2, "dispo"], ["B, damit der Ärger weg ist", 0.5, null], ["Beide je zur Hälfte", 0.6, null], ["Die mit den schlechteren Aussichten", 1, null]]],
+  ["q-dis2", "disc", "Eine Aktie fiel von 100 € auf 60 €. Was stimmt?", "Der Ankereffekt: Der alte Preis fühlt sich ‚richtig‘ an, ist aber kein Maßstab.",
+    [["Sie ist jetzt günstig", 0.1, "anchor"], ["Sie muss wieder auf 100 € steigen", 0, "anchor"], ["Der alte Preis sagt nichts über den heutigen Wert", 1, null]]],
+  ["q-dis3", "disc", "Du bekommst 2.000 € Steuererstattung. Was machst du?", "Mentale Buchführung: Geld aus ‚Extra-Töpfen‘ wird oft leichtsinniger ausgegeben.",
+    [["Heißer Tipp – ist ja Bonusgeld", 0, "mental"], ["Ich gönne mir alles davon", 0.3, "mental"], ["Notgroschen oder Schulden zuerst", 0.9, null], ["Wie normales Geld nach meinem Plan", 1, null]]],
+  ["q-kn1", "know", "100 € liegen 5 Jahre bei 2 % Zinsen pro Jahr. Wie viel hast du danach?", "Grundfrage 1 (Zinseszins) aus der Finanzwissen-Forschung von Lusardi & Mitchell.",
+    [["Mehr als 110 €", 1, null], ["Genau 110 €", 0.3, null], ["Weniger als 110 €", 0, null], ["Weiß nicht", 0, null]]],
+  ["q-kn2", "know", "Dein Zins ist 1 %, die Inflation 2 %. Was kannst du dir nach einem Jahr kaufen?", "Grundfrage 2 (Inflation): Real verlierst du hier jedes Jahr etwa 1 %.",
+    [["Mehr als heute", 0, null], ["Genauso viel", 0, null], ["Weniger als heute", 1, null], ["Weiß nicht", 0, null]]],
+  ["q-kn3", "know", "„Eine einzelne Aktie ist meist sicherer als ein breiter Aktienfonds.“", "Grundfrage 3 (Streuung): Ein Fonds verteilt das Risiko auf viele Firmen.",
+    [["Stimmt", 0, null], ["Stimmt nicht", 1, null], ["Weiß nicht", 0, null]]],
+  ["q-kn4", "know", "Welchen Anteil deines Aktien-Gelds würdest du in deutsche Firmen stecken?", "Deutschland macht rund 2 % des Welt-Aktienmarkts aus.",
+    [["Mehr als 60 %", 0.15, "home"], ["30 bis 60 %", 0.45, "home"], ["10 bis 30 %", 0.8, null], ["So viel wie im Welt-ETF", 1, null]]],
+];
+
+const INVESTOR_TYPES = {
+  safe: { name: "Sicherheits-Typ", emoji: "🛡️", text: "Du schützt dein Geld zuerst. Das bewahrt dich vor großen Fehlern, kann aber Rendite kosten – vor allem durch Inflation.",
+    strength: "Kaum Gefahr von Zockerei und Panik.", risk: "Zu viel Tagesgeld verliert real an Wert.", tips: ["Ein kleiner, breiter ETF-Sparplan ist ein guter erster Schritt.", "Lege den Notgroschen fest – alles darüber darf langfristig arbeiten.", "Spiele im Simulator ‚Vorsichtig‘ gegen ‚Ausgewogen‘ mit Inflation durch."] },
+  feel: { name: "Gefühls-Typ", emoji: "🌊", text: "Stimmungen, Schlagzeilen und Kursbewegungen beeinflussen dich stark. Das ist menschlich – aber teuer.",
+    strength: "Du bist aufmerksam und reagierst schnell.", risk: "Kaufen im Hype, Verkaufen in der Panik.", tips: ["Schreibe deinen Krisenplan und lies ihn bei jedem Rückgang.", "Automatisiere mit Sparplänen – dann entscheidet der Plan.", "Schau nur einmal im Monat ins Depot."] },
+  adventure: { name: "Abenteuer-Typ", emoji: "🚀", text: "Du liebst Chancen und traust dir viel zu. Mut ist gut – Selbstüberschätzung führt aber zu Klumpenrisiken.",
+    strength: "Du nutzt Chancen, die andere übersehen.", risk: "Zu wenig Streuung, zu viel Handel.", tips: ["Höchstens 10 % für ‚Spielgeld‘, der Rest breit gestreut.", "Vergleiche jede Idee mit dem Welt-ETF als Benchmark.", "Mache den Crash-Test im Simulator mit deinem Depot."] },
+  analyst: { name: "Analyse-Typ", emoji: "🔬", text: "Du denkst nach, kennst die Grundlagen und schätzt dich realistisch ein. Achte nur darauf, nicht zu viel zu optimieren.",
+    strength: "Fundierte, ruhige Entscheidungen.", risk: "Analyse-Lähmung oder zu häufiges Umschichten.", tips: ["Lege feste Rebalancing-Termine fest (z. B. einmal im Jahr).", "Nutze Korrelationen und Drawdown im Depot-Bereich.", "Teste Absicherungen im Strategie-Labor."] },
+  plan: { name: "Planungs-Typ", emoji: "🧭", text: "Du bist ausgewogen: bereit für Risiko, aber mit Regeln. Das ist die beste Basis für langfristigen Erfolg.",
+    strength: "Disziplin und Geduld.", risk: "Pläne veralten, wenn sich das Leben ändert.", tips: ["Prüfe einmal im Jahr Ziele und Aufteilung.", "Erhöhe die Sparrate bei jeder Gehaltserhöhung.", "Dokumentiere deine Regeln – unten im Profil."] },
+};
+
+/** Wertet den Fragebogen aus: Werte je Dimension, Denkfallen, Typ, gemessenes Risiko */
+function psychResult(answers) {
+  const dims = {};
+  const sums = {};
+  const biasHits = {};
+  let answered = 0;
+  for (const [id, dim, , , opts] of PSYCH_QUESTIONS) {
+    const k = answers[id];
+    if (k === undefined || k === null || !opts[k]) continue;
+    answered++;
+    const [, score, bias] = opts[k];
+    sums[dim] = sums[dim] || [0, 0];
+    sums[dim][0] += score; sums[dim][1] += 1;
+    if (bias) biasHits[bias] = (biasHits[bias] || 0) + 1;
+  }
+  for (const d of Object.keys(PSYCH_DIMS)) dims[d] = sums[d] ? sums[d][0] / sums[d][1] : null;
+  // Gegenwartsfalle: "heute" gewählt, aber bei gleichem Abstand in der Zukunft "später"
+  if (answers["q-pat1"] === 0 && answers["q-pat2"] === 1) biasHits.present = (biasHits.present || 0) + 1;
+  const v = (d, f = 0.5) => (dims[d] === null ? f : dims[d]);
+  const lossOpt = answers["q-loss1"];
+  const lambda = lossOpt === undefined ? null : [1.1, 1.5, 2, 3, 4][lossOpt];
+  const measuredRisk = Math.max(1, Math.min(7, Math.round(1 + 6 * (0.55 * v("risk") + 0.25 * v("calm") + 0.2 * v("emo")))));
+  let type = "plan";
+  if (v("risk") < 0.35) type = "safe";
+  else if (v("emo") < 0.45 || v("indep") < 0.4) type = "feel";
+  else if (v("risk") >= 0.65 && v("calib") < 0.55) type = "adventure";
+  else if (v("know") >= 0.75 && v("calib") >= 0.7) type = "analyst";
+  const biases = Object.entries(biasHits).sort((a, b) => b[1] - a[1]).map(([k, n]) => ({ key: k, n, ...BIASES[k] }));
+  return { dims, biases, type, lambda, measuredRisk, answered, total: PSYCH_QUESTIONS.length };
+}
+
+// ---------------------------------------------------------------------
 // Zustand: Profil, Depot, Lernfortschritt
 // ---------------------------------------------------------------------
 function todayIso(offsetDays = 0) {
@@ -790,6 +1051,11 @@ function defaultState() {
       "eth": [1.24, 1950], "gold": [2.15, 1820], "infra": [56.5, 50.0] },
     transactions: [{ date: todayIso(-200), kind: "Einzahlung", asset: "", amount: 40000 }],
     lessons: [],
+    targets: null,          // Zielaufteilung je Anlageklasse (null = passend zum Risikoprofil)
+    plans: [{ id: "world-etf", amount: 150 }, { id: "green-bond", amount: 50 }],   // Sparpläne pro Monat
+    psych: { answers: {}, crisisPlan: "", rules: [], doneAt: "" },   // Anlegerpsychologie
+    newsKey: "",            // optional: kostenloser Finnhub-Schlüssel für mehr Weltnachrichten
+    theme: "schwarz",       // Darstellung: "schwarz" oder "nachtblau"
   };
 }
 
@@ -798,6 +1064,7 @@ class AppState {
   constructor(saved, onSave) {
     this.data = Object.assign(defaultState(), saved || {});
     this.data.profile = Object.assign(defaultState().profile, this.data.profile || {});
+    this.data.psych = Object.assign(defaultState().psych, this.data.psych || {});
     this.assets = makeAssets();
     this.rng = makeRng(Date.now() % 100000);
     this.onSave = onSave || (() => {});
@@ -892,6 +1159,77 @@ class AppState {
     this.addTx("Verkauf", qty * a.price, a.name);
   }
 
+  // --- Portfolio-Management ---
+  /** Alle Positionen mit Wert, Gewicht, Gewinn/Verlust, Tagesänderung und Ertrag */
+  positions() {
+    const tot = Math.max(this.total(), 1);
+    return Object.entries(this.data.holdings).map(([id, [q, avg]]) => {
+      const a = this.assets[id];
+      const value = q * a.price, cost = q * avg;
+      return { id, a, q, avg, value, cost, pl: value - cost, plPct: cost ? value / cost - 1 : 0, weight: value / tot,
+        day: a.dayChange, dayEur: value - value / (1 + a.dayChange), income: value * a.income };
+    });
+  }
+  targets() { return this.data.targets || defaultTargets(this.profile.risk); }
+  /** Ist- und Zielwerte je Anlageklasse und was zu kaufen/verkaufen wäre */
+  rebalancePlan() {
+    const tot = this.total();
+    const cur = Object.fromEntries(this.allocation().map(([c, v]) => [c, v]));
+    const t = this.targets();
+    return ASSET_CLASSES.filter((c) => (t[c] || 0) > 0 || (cur[c] || 0) > 0).map((c) => {
+      const now = cur[c] || 0, goal = (t[c] || 0) * tot;
+      return { cls: c, now, goal, nowPct: now / Math.max(tot, 1), goalPct: t[c] || 0, diff: goal - now };
+    });
+  }
+  /** Führt das Rebalancing im Demo-Depot aus: erst verkaufen, dann kaufen. Gibt ein Protokoll zurück. */
+  rebalance(threshold = 0.01) {
+    const tot = this.total();
+    const plan = this.rebalancePlan();
+    const log = [];
+    for (const p of plan) {
+      if (p.cls === "Cash" || p.diff >= -threshold * tot) continue;
+      let rest = -p.diff;
+      const pos = this.positions().filter((x) => x.a.cls === p.cls).sort((a, b) => b.value - a.value);
+      for (const x of pos) {
+        if (rest <= 1) break;
+        const amt = Math.min(rest, x.value);
+        this.sell(x.id, amt);
+        log.push(`Verkauf ${x.a.name}: ${fmtEur(amt)}`);
+        rest -= amt;
+      }
+    }
+    for (const p of plan) {
+      if (p.cls === "Cash" || p.diff <= threshold * tot) continue;
+      const pos = this.positions().filter((x) => x.a.cls === p.cls).sort((a, b) => b.value - a.value);
+      const id = pos.length ? pos[0].id : CLASS_DEFAULT_ASSET[p.cls];
+      const amt = Math.min(p.diff, this.data.cash);
+      if (!id || amt < 1) continue;
+      try { this.buy(id, amt); log.push(`Kauf ${this.assets[id].name}: ${fmtEur(amt)}`); }
+      catch (err) { log.push(`${this.assets[id].name} übersprungen: ${err.message}`); }
+    }
+    return log;
+  }
+  /** Führt alle Sparpläne einmal aus (ein Monat). */
+  runPlans() {
+    const log = [];
+    for (const p of this.data.plans) {
+      try { this.buy(p.id, p.amount); log.push(`✓ ${this.assets[p.id].name}: ${fmtEur(p.amount)}`); }
+      catch (err) { log.push(`✗ ${this.assets[p.id].name}: ${err.message}`); }
+    }
+    return log;
+  }
+  /** Wert je Anlageklasse über die letzten 365 Tage (für das Flächendiagramm) */
+  classHistory() {
+    const out = {};
+    for (const [k, [q]] of Object.entries(this.data.holdings)) {
+      const c = this.assets[k].cls;
+      out[c] = out[c] || new Array(365).fill(0);
+      for (let i = 0; i < 365; i++) out[c][i] += q * this.assets[k].history[i];
+    }
+    out["Cash"] = new Array(365).fill(this.data.cash);
+    return out;
+  }
+
   // --- Lernen ---
   courseProgress(course) {
     return course.lessons.filter(l => this.data.lessons.includes(l.id)).length / course.lessons.length;
@@ -917,5 +1255,7 @@ class AppState {
 if (typeof module !== "undefined" && module.exports) {
   module.exports = { fmtNum, fmtEur, fmtPct, makeAssets, valueMatch, portfolioStats, simulate, futureValue,
     requiredMonthly, blackScholes, derivativeProfit, attackerSuccess, sha256, MiniChain, runChainScript,
-    CityModel, BUILDINGS, GAMES, nash, tournament, AppState, defaultState, COURSES };
+    CityModel, BUILDINGS, GAMES, nash, tournament, AppState, defaultState, COURSES,
+    riskMetrics, drawdownSeries, monthlyReturns, sma, pearson, dailyReturns, concentration, defaultTargets,
+    analyzeNews, newsSentiment, psychResult, PSYCH_QUESTIONS };
 }
