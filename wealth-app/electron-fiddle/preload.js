@@ -12,4 +12,6 @@ contextBridge.exposeInMainWorld("investmindSpeicher", {
   speichern: (daten) => ipcRenderer.invoke("daten:speichern", daten),
   pfad: () => ipcRenderer.invoke("daten:pfad"),
   nachrichten: (optionen) => ipcRenderer.invoke("news:laden", optionen),
+  markt: (optionen) => ipcRenderer.invoke("markt:laden", optionen),
+  marktSuche: (text) => ipcRenderer.invoke("markt:suche", text),
 });

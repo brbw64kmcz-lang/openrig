@@ -3,7 +3,7 @@
    Der "Hauptprozess" von Electron: öffnet das App-Fenster, speichert
    deine Daten auf der Festplatte und schreibt Meldungen in die Konsole
    (das Terminal in VS Code) – wie die Konsole in Swift Playgrounds.
-   Neu: holt echte Kapitalmarkt-Nachrichten aus kostenlosen Quellen.
+   Neu: holt echte Kapitalmarkt-Nachrichten und echte Kurse aus kostenlosen Quellen.
    ===================================================================== */
 "use strict";
 
@@ -183,6 +183,87 @@ async function loadNews({ force = false, finnhubKey = "" } = {}) {
 }
 
 ipcMain.handle("news:laden", (_event, options) => loadNews(options || {}));
+
+// ---------------------------------------------------------------------
+// Echte Marktdaten: Yahoo Finance (ohne Anmeldung), Krypto-Ersatz: CoinGecko
+// ---------------------------------------------------------------------
+const MARKET_CACHE_MS = 5 * 60 * 1000;
+const marketCache = new Map();
+const MARKET_RANGES = { "1M": ["1mo", "1d", 30], "6M": ["6mo", "1d", 180], "1J": ["1y", "1d", 365], "5J": ["5y", "1wk", 1825] };
+const GECKO_IDS = { "BTC-EUR": "bitcoin", "ETH-EUR": "ethereum" };
+const SYMBOL_RE = /^[A-Za-z0-9.\-=^]{1,20}$/;
+
+function dayChangeOf(series, price) {
+  if (series.length < 2) return 0;
+  const last = series[series.length - 1];
+  const sameDay = new Date(last[0]).toDateString() === new Date().toDateString() || Math.abs(last[1] - price) < 1e-9;
+  const prev = sameDay ? series[series.length - 2][1] : last[1];
+  return prev ? price / prev - 1 : 0;
+}
+
+async function yahooChart(symbol, rangeKey) {
+  const [range, interval] = MARKET_RANGES[rangeKey] || MARKET_RANGES["1J"];
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=${range}&interval=${interval}&includePrePost=false`;
+  const j = JSON.parse(await fetchText(url));
+  const r = j.chart && j.chart.result && j.chart.result[0];
+  if (!r) throw new Error((j.chart && j.chart.error && j.chart.error.description) || "keine Daten");
+  const m = r.meta || {};
+  const closes = (r.indicators && r.indicators.quote && r.indicators.quote[0] && r.indicators.quote[0].close) || [];
+  const series = (r.timestamp || []).map((t, i) => [t * 1000, closes[i]]).filter((p) => typeof p[1] === "number" && isFinite(p[1]));
+  if (!series.length) throw new Error("keine Kurse");
+  const price = typeof m.regularMarketPrice === "number" ? m.regularMarketPrice : series[series.length - 1][1];
+  return {
+    symbol: m.symbol || symbol, name: m.longName || m.shortName || symbol, currency: m.currency || "", exchange: m.fullExchangeName || m.exchangeName || "",
+    price, dayChange: dayChangeOf(series, price), high52: m.fiftyTwoWeekHigh || null, low52: m.fiftyTwoWeekLow || null,
+    time: m.regularMarketTime ? m.regularMarketTime * 1000 : series[series.length - 1][0], series, source: "Yahoo Finance",
+  };
+}
+
+async function geckoChart(symbol, rangeKey) {
+  const id = GECKO_IDS[symbol];
+  const days = (MARKET_RANGES[rangeKey] || MARKET_RANGES["1J"])[2];
+  const j = JSON.parse(await fetchText(`https://api.coingecko.com/api/v3/coins/${id}/market_chart?vs_currency=eur&days=${days}`));
+  const series = (j.prices || []).filter((p) => isFinite(p[1]));
+  if (!series.length) throw new Error("keine Kurse");
+  const last = series[series.length - 1];
+  const dayAgo = series.slice().reverse().find((p) => p[0] <= last[0] - 86400000) || series[0];
+  return { symbol, name: id === "bitcoin" ? "Bitcoin" : "Ethereum", currency: "EUR", exchange: "CoinGecko", price: last[1],
+    dayChange: dayAgo[1] ? last[1] / dayAgo[1] - 1 : 0, high52: null, low52: null, time: last[0], series, source: "CoinGecko" };
+}
+
+async function loadQuote(symbol, rangeKey, force) {
+  const key = symbol + "|" + rangeKey;
+  const hit = marketCache.get(key);
+  if (!force && hit && Date.now() - hit.time < MARKET_CACHE_MS) return hit.data;
+  let data;
+  try {
+    data = await yahooChart(symbol, rangeKey);
+  } catch (err) {
+    if (!GECKO_IDS[symbol]) throw err;
+    data = await geckoChart(symbol, rangeKey);
+  }
+  marketCache.set(key, { time: Date.now(), data });
+  return data;
+}
+
+ipcMain.handle("markt:laden", async (_event, { symbols = [], range = "1J", force = false } = {}) => {
+  const list = [...new Set(symbols)].filter((s) => SYMBOL_RE.test(s)).slice(0, 30);
+  const res = await Promise.allSettled(list.map((s) => loadQuote(s, range, force)));
+  const items = [], errors = [];
+  res.forEach((r, i) => (r.status === "fulfilled" ? items.push(r.value) : errors.push({ symbol: list[i], error: String(r.reason && r.reason.message || r.reason) })));
+  log(`Marktdaten (${range}): ${items.length} von ${list.length} Kursen geladen.` + (errors.length ? ` Fehlt: ${errors.map((e) => e.symbol).join(", ")}` : ""));
+  return { items, errors, fetchedAt: new Date().toISOString() };
+});
+
+ipcMain.handle("markt:suche", async (_event, query) => {
+  const q = String(query || "").trim().slice(0, 40);
+  if (!q) return [];
+  const j = JSON.parse(await fetchText(`https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=8&newsCount=0&lang=de-DE&region=DE`));
+  return (j.quotes || []).filter((x) => x.symbol && SYMBOL_RE.test(x.symbol)).map((x) => ({
+    symbol: x.symbol, name: x.longname || x.shortname || x.symbol, exchange: x.exchDisp || x.exchange || "", type: x.typeDisp || x.quoteType || "",
+  }));
+});
+
 
 
 // ---------------------------------------------------------------------

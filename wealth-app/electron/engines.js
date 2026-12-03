@@ -1034,6 +1034,18 @@ function psychResult(answers) {
 }
 
 // ---------------------------------------------------------------------
+// Echte Marktdaten: Kürzel (Yahoo Finance) für Indizes und reale Gegenstücke
+// ---------------------------------------------------------------------
+const REAL_INDICES = [["^GDAXI", "DAX"], ["^STOXX50E", "Euro Stoxx 50"], ["^GSPC", "S&P 500"], ["^IXIC", "Nasdaq"],
+  ["^N225", "Nikkei 225"], ["EURUSD=X", "Euro / US-Dollar"], ["GC=F", "Gold"], ["BZ=F", "Öl (Brent)"], ["BTC-EUR", "Bitcoin"], ["^TNX", "US-Zins 10 Jahre"]];
+const REAL_TWINS = {
+  "world-etf": ["EUNL.DE", "iShares Core MSCI World"], "usa500": ["SXR8.DE", "iShares Core S&P 500"],
+  "clean": ["IQQH.DE", "iShares Global Clean Energy"], "reit-res": ["VNA.DE", "Vonovia"],
+  "btc": ["BTC-EUR", "Bitcoin"], "eth": ["ETH-EUR", "Ethereum"], "gold": ["GC=F", "Gold (Future)"],
+  "oil": ["BZ=F", "Brent (Future)"], "copper": ["HG=F", "Kupfer (Future)"], "wheat": ["ZW=F", "Weizen (Future)"],
+};
+
+// ---------------------------------------------------------------------
 // Zustand: Profil, Depot, Lernfortschritt
 // ---------------------------------------------------------------------
 function todayIso(offsetDays = 0) {
@@ -1056,6 +1068,7 @@ function defaultState() {
     psych: { answers: {}, crisisPlan: "", rules: [], doneAt: "" },   // Anlegerpsychologie
     newsKey: "",            // optional: kostenloser Finnhub-Schlüssel für mehr Weltnachrichten
     theme: "schwarz",       // Darstellung: "schwarz" oder "nachtblau"
+    watch: ["SAP.DE", "SIE.DE", "AAPL", "NVDA"],   // eigene Watchlist (echte Kürzel)
   };
 }
 

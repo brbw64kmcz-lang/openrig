@@ -85,6 +85,20 @@ corporate-state/
 | Diagramme | Maus-Info (Tooltip) mit Datum und Werten, Zeitraum 1M/3M/6M/1J, Vergleich mit Welt-ETF, gleitende Durchschnitte, Histogramm, Drawdown, Monatsrenditen, gestapelte Flächen, Depot-Heatmap, Netzdiagramm |
 | Anlegerprofil | 20 Fragen zur Anlegerpsychologie: 8 Dimensionen, Anlegertyp, Verlustaversion λ, Denkfallen mit Gegenmittel, Abgleich Selbstbild – Messung – Depot, Verhaltensanalyse, Krisenplan, eigene Regeln |
 
+## Echte Kurse (kostenlos)
+
+Im Portfolio-Bereich zeigt die Karte **Echte Marktdaten** echte Kurse: Indizes, reale Gegenstücke deiner
+Demo-Anlagen (z. B. EUNL.DE für den Welt-ETF) und eine eigene Watchlist mit Suche.
+
+| Quelle | Inhalt | Anmeldung |
+|---|---|---|
+| Yahoo Finance (Chart- und Such-Schnittstelle) | Aktien, ETFs, Indizes, Rohstoffe, Devisen, Krypto | keine |
+| CoinGecko | Ersatz für Bitcoin und Ethereum | keine |
+
+Geladen wird über `main.js` (`markt:laden`, `markt:suche`), Zwischenspeicher 5 Minuten. Kurse können verzögert
+sein. Die Yahoo-Schnittstelle ist inoffiziell: für Lernen und privaten Gebrauch geeignet, nicht für eine App,
+die du verkaufst.
+
 ## Nachrichten-API (kostenlos)
 
 Die Nachrichten holt **main.js** (der Hauptprozess), nicht das Fenster. Das ist sicherer und umgeht
