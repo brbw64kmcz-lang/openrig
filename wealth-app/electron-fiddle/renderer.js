@@ -1348,7 +1348,7 @@ const view = {
   hedge: null,
   gt: null,
   tourRounds: 20,
-  city: { tool: "Wohnhaus", heat: false, sel: null, rot: 0 },
+  city: { tool: "Wohnhaus", heat: false, sel: null, night: false, spin: false, cam: { yaw: 0.78, pitch: 0.55, dist: 11 } },
   chat: [],
   script: null,
   console: [],
@@ -2497,78 +2497,597 @@ function updateAttack() {
 }
 
 // ---------------------------------------------------------------------
-// Immobilien-Labor (isometrische 3D-Stadt)
+// Immobilien-Labor: 3D-Stadt (frei drehbar, kleine eigene 3D-Engine)
 // ---------------------------------------------------------------------
-const ISO = { W: 640, H: 470, tw: 74, th: 37, ox: 320, oy: 150, scale: 40 };
+const FLOOR = 0.09;                       // Höhe eines Stockwerks (1 Feld ≈ 30 m)
+const LOT = 0.84;                         // Grundstücksgröße, der Rest ist Straße
+const SUN = norm3([-0.42, 0.8, -0.43]);   // Richtung zur Sonne
+
+function sub3(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+function dot3(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+function cross3(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+function norm3(a) { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; }
+function lerp3(a, b, t) { return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+function rgbOf(c) {
+  if (Array.isArray(c)) return c;
+  if (c[0] === "#") return [parseInt(c.slice(1, 3), 16), parseInt(c.slice(3, 5), 16), parseInt(c.slice(5, 7), 16)];
+  return c.match(/\d+/g).slice(0, 3).map(Number);
+}
+function mixRgb(a, b, t) { a = rgbOf(a); b = rgbOf(b); return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]; }
+function rgbStr(c, f = 1, a = 1) {
+  const [r, g, b] = rgbOf(c);
+  const k = (x) => Math.max(0, Math.min(255, Math.round(x * f)));
+  return `rgba(${k(r)},${k(g)},${k(b)},${a})`;
+}
+function rnd01(i, k) { const x = Math.sin(i * 127.1 + k * 311.7) * 43758.5453; return x - Math.floor(x); }
+function heatColor(t) { return t < 0.5 ? mixRgb([70, 120, 240], [250, 210, 90], t * 2) : mixRgb([250, 210, 90], [240, 80, 70], t * 2 - 1); }
+
+/** Ein Gebäude als Liste von Flächen (Polygone im Raum) */
+class Mesh {
+  constructor(i, cx, cz) { this.i = i; this.c = [cx, 0, cz]; this.faces = []; this.ground = []; this.shadows = []; this.top = 0; }
+  face(p, col, deco = null) {
+    let n = norm3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])));
+    const m = [0, 0, 0];
+    for (const q of p) { m[0] += q[0] / p.length; m[1] += q[1] / p.length; m[2] += q[2] / p.length; this.top = Math.max(this.top, q[1]); }
+    if (dot3(n, sub3(m, this.oc)) < 0) n = [-n[0], -n[1], -n[2]];   // Normale zeigt nach außen
+    this.faces.push({ p, n, m, col: rgbOf(col), deco });
+  }
+  flat(p, col) { this.ground.push({ p, col: rgbOf(col) }); }
+  rect(x0, z0, x1, z1, y, col) { this.flat([[x0, y, z0], [x1, y, z0], [x1, y, z1], [x0, y, z1]], col); }
+  box(x0, y0, z0, x1, y1, z1, col, o = {}) {
+    this.oc = [(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2];
+    const S = {
+      s: [[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]],
+      n: [[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]],
+      e: [[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]],
+      w: [[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]],
+    };
+    for (const k of ["s", "n", "e", "w"]) {
+      const len = k === "s" || k === "n" ? x1 - x0 : z1 - z0;
+      this.face(S[k], col, typeof o.deco === "function" ? o.deco(k, len) : o.deco || null);
+    }
+    if (o.top !== false) this.face([[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], o.top || col);
+    if (o.shadow !== false) this.shadows.push([[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1], [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1]]);
+  }
+  /** Satteldach: First entlang x (alongX) oder z */
+  gable(x0, y0, z0, x1, y1, z1, alongX, col, wall) {
+    this.oc = [(x0 + x1) / 2, y0 + (y1 - y0) * 0.33, (z0 + z1) / 2];
+    if (alongX) {
+      const zm = (z0 + z1) / 2, r0 = [x0, y1, zm], r1 = [x1, y1, zm];
+      this.face([[x0, y0, z1], [x1, y0, z1], r1, r0], col);
+      this.face([[x1, y0, z0], [x0, y0, z0], r0, r1], col);
+      this.face([[x0, y0, z0], [x0, y0, z1], r0], wall);
+      this.face([[x1, y0, z1], [x1, y0, z0], r1], wall);
+      this.shadows.push([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], r0, r1]);
+    } else {
+      const xm = (x0 + x1) / 2, r0 = [xm, y1, z0], r1 = [xm, y1, z1];
+      this.face([[x1, y0, z0], [x1, y0, z1], r1, r0], col);
+      this.face([[x0, y0, z1], [x0, y0, z0], r0, r1], col);
+      this.face([[x0, y0, z0], [x1, y0, z0], r0], wall);
+      this.face([[x1, y0, z1], [x0, y0, z1], r1], wall);
+      this.shadows.push([[x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], r0, r1]);
+    }
+  }
+  prism(cx, cz, r, y0, y1, col, sides = 8, top = null) {
+    this.oc = [cx, (y0 + y1) / 2, cz];
+    const ring = (y) => Array.from({ length: sides }, (_, k) => [cx + r * Math.cos(k / sides * 2 * Math.PI), y, cz + r * Math.sin(k / sides * 2 * Math.PI)]);
+    const a = ring(y0), b = ring(y1);
+    for (let k = 0; k < sides; k++) { const j = (k + 1) % sides; this.face([a[k], a[j], b[j], b[k]], col); }
+    if (top !== false) this.face(b.slice(), top || col);
+    this.shadows.push(a.concat(b));
+  }
+  cone(cx, cz, r, y0, y1, col, sides = 7) {
+    this.oc = [cx, y0 + (y1 - y0) * 0.25, cz];
+    const a = Array.from({ length: sides }, (_, k) => [cx + r * Math.cos(k / sides * 2 * Math.PI), y0, cz + r * Math.sin(k / sides * 2 * Math.PI)]);
+    const tip = [cx, y1, cz];
+    for (let k = 0; k < sides; k++) this.face([a[k], a[(k + 1) % sides], tip], col);
+    this.shadows.push(a.concat([tip]));
+  }
+  blob(cx, cy, cz, r, col, sides = 8) {
+    this.oc = [cx, cy, cz];
+    const a = Array.from({ length: sides }, (_, k) => [cx + r * Math.cos(k / sides * 2 * Math.PI), cy, cz + r * Math.sin(k / sides * 2 * Math.PI)]);
+    const up = [cx, cy + r * 1.05, cz], dn = [cx, cy - r * 0.75, cz];
+    for (let k = 0; k < sides; k++) { const j = (k + 1) % sides; this.face([a[k], a[j], up], col); this.face([a[j], a[k], dn], col); }
+    this.shadows.push(a.concat([up, dn]));
+  }
+  tree(x, z, s, seed) {
+    const leaf = [[78, 138, 74], [64, 120, 70], [96, 150, 82], [58, 108, 88]][Math.floor(rnd01(seed, 3) * 4)];
+    this.prism(x, z, s * 0.14, 0, s * 0.9, [106, 78, 54], 5, false);
+    if (rnd01(seed, 4) > 0.55) this.cone(x, z, s * 0.55, s * 0.6, s * 2.3, mixRgb(leaf, [40, 80, 60], 0.35));
+    else this.blob(x, s * 1.45, z, s * 0.62, leaf);
+  }
+}
+
+const PLASTER = ["#e9e1d3", "#dccab0", "#cfd6dc", "#e6c7b4", "#f1efe8", "#d8d2c2"];
+const ROOFS = ["#8a4636", "#9b5a3f", "#5b606b", "#74443a"];
+
+// Bauplan je Gebäudetyp (f = Preisfaktor: teure Lagen bekommen mehr Stockwerke)
+const BUILDERS = {
+  "Leer": (m, cx, cz) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [98, 120, 84]);
+  },
+  "Wohnhaus": (m, cx, cz, f, i, tint) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [168, 172, 178]);
+    m.rect(cx - h + 0.04, cz + 0.2, cx + h - 0.04, cz + h - 0.04, 0.007, [110, 156, 90]);
+    const fl = Math.max(2, Math.min(7, Math.round(4 * f)));
+    const H = fl * FLOOR;
+    const alongX = rnd01(i, 1) > 0.45;
+    const w = alongX ? 0.62 : 0.42, d = alongX ? 0.4 : 0.56;
+    const x0 = cx - w / 2, x1 = cx + w / 2, z0 = cz - d / 2 - 0.06, z1 = cz + d / 2 - 0.06;
+    const wall = tint || PLASTER[Math.floor(rnd01(i, 2) * PLASTER.length)];
+    m.box(x0, 0, z0, x1, H, z1, wall, { top: false, deco: (k, len) => ({ t: "win", fl, cols: Math.max(2, Math.round(len / 0.13)), seed: i * 13 + k.charCodeAt(0), door: k === "s" }) });
+    m.gable(x0 - 0.03, H, z0 - 0.03, x1 + 0.03, H + 0.19, z1 + 0.03, alongX, ROOFS[Math.floor(rnd01(i, 5) * ROOFS.length)], wall);
+    m.box(x0 + w * 0.7, H + 0.04, cz - 0.08, x0 + w * 0.7 + 0.045, H + 0.24, cz - 0.035, [122, 70, 56]);
+    m.tree(cx - h + 0.12, cz + h - 0.12, 0.09, i * 3 + 1);
+    m.tree(cx + h - 0.12, cz + h - 0.1, 0.075, i * 3 + 2);
+  },
+  "Wohnturm": (m, cx, cz, f, i, tint) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [160, 164, 172]);
+    const fl = Math.max(8, Math.min(30, Math.round(15 * f)));
+    const H = 0.1 + fl * 0.08;
+    m.box(cx - 0.3, 0, cz - 0.3, cx + 0.3, 0.1, cz + 0.3, [64, 72, 84], { top: [96, 100, 108], deco: { t: "win", fl: 1, cols: 1, shop: true, seed: i } });
+    const wall = tint || "#d9d6cf";
+    m.box(cx - 0.22, 0.1, cz - 0.22, cx + 0.22, H, cz + 0.22, wall, { top: [92, 96, 104], deco: (k) => ({ t: "win", fl, cols: 4, seed: i * 17 + k.charCodeAt(0), slabs: true, off: 0.1 }) });
+    m.box(cx - 0.1, H, cz - 0.12, cx + 0.06, H + 0.07, cz + 0.02, [150, 154, 160]);
+  },
+  "Büro": (m, cx, cz, f, i, tint) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [172, 176, 182]);
+    const fl = Math.max(6, Math.min(28, Math.round(12 * f)));
+    const H = fl * FLOOR;
+    const glass = tint || [86, 122, 166];
+    m.box(cx - 0.29, 0, cz - 0.24, cx + 0.29, H, cz + 0.24, glass, { top: [70, 76, 86], deco: { t: "curtain", fl, cols: 7, seed: i } });
+    m.box(cx - 0.2, H, cz - 0.16, cx + 0.2, H + 0.14, cz + 0.16, mixRgb(glass, [255, 255, 255], 0.12), { top: [70, 76, 86], deco: { t: "curtain", fl: 2, cols: 5, seed: i + 9 } });
+    m.prism(cx + 0.1, cz, 0.01, H + 0.14, H + 0.4, [200, 204, 210], 4);
+    m.box(cx - 0.12, 0, cz + 0.24, cx + 0.12, 0.05, cz + 0.32, [52, 58, 68], { shadow: false });
+  },
+  "Handel": (m, cx, cz, f, i, tint) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [184, 186, 190]);
+    const fl = Math.max(1, Math.min(3, Math.round(2 * f)));
+    const H = fl * FLOOR + 0.02;
+    const wall = tint || "#ece6da";
+    m.box(cx - 0.35, 0, cz - 0.3, cx + 0.35, H, cz + 0.26, wall, { top: [104, 108, 116], deco: (k, len) => ({ t: "win", fl, cols: Math.max(2, Math.round(len / 0.14)), shop: k === "s" || k === "e", seed: i * 7 + k.charCodeAt(0) }) });
+    const awn = [[196, 64, 52], [38, 138, 130], [52, 92, 170]][Math.floor(rnd01(i, 6) * 3)];
+    m.box(cx - 0.33, 0.07, cz + 0.26, cx + 0.33, 0.085, cz + 0.34, awn);
+    m.box(cx - 0.15, H, cz + 0.16, cx + 0.15, H + 0.07, cz + 0.19, [255, 204, 77]);
+    m.box(cx - 0.25, H, cz - 0.22, cx - 0.14, H + 0.05, cz - 0.12, [176, 180, 186]);
+    m.box(cx + 0.05, H, cz - 0.22, cx + 0.16, H + 0.05, cz - 0.12, [176, 180, 186]);
+  },
+  "Park": (m, cx, cz, f, i) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [92, 150, 82]);
+    m.flat([[cx - h, 0.007, cz + h - 0.06], [cx - h, 0.007, cz + h], [cx + h, 0.007, cz - h + 0.06], [cx + h, 0.007, cz - h]].reverse(), [205, 192, 158]);
+    const pond = Array.from({ length: 10 }, (_, k) => [cx + 0.17 + 0.13 * Math.cos(k / 10 * 2 * Math.PI), 0.008, cz - 0.15 + 0.09 * Math.sin(k / 10 * 2 * Math.PI)]);
+    m.flat(pond, [70, 132, 176]);
+    for (const [dx, dz, s] of [[-0.25, -0.22, 0.1], [-0.05, -0.28, 0.08], [-0.28, 0.08, 0.11], [0.05, 0.25, 0.09], [0.28, 0.22, 0.08], [-0.12, 0.3, 0.07]]) m.tree(cx + dx, cz + dz, s, i * 11 + dx * 100);
+  },
+  "Schule": (m, cx, cz, f, i, tint) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [176, 172, 160]);
+    m.rect(cx - 0.02, cz - 0.02, cx + 0.38, cz + 0.38, 0.007, [190, 86, 70]);
+    m.rect(cx + 0.02, cz + 0.02, cx + 0.34, cz + 0.34, 0.009, [84, 150, 84]);
+    m.rect(cx + 0.175, cz + 0.02, cx + 0.185, cz + 0.34, 0.011, [240, 240, 240]);
+    const brick = tint || [178, 92, 64];
+    m.box(cx - 0.38, 0, cz - 0.38, cx + 0.12, 0.27, cz - 0.1, brick, { top: [92, 96, 104], deco: (k, len) => ({ t: "win", fl: 3, cols: Math.max(2, Math.round(len / 0.1)), seed: i * 5 + k.charCodeAt(0), door: k === "s" }) });
+    m.box(cx - 0.38, 0, cz - 0.1, cx - 0.14, 0.18, cz + 0.34, brick, { top: [92, 96, 104], deco: (k, len) => ({ t: "win", fl: 2, cols: Math.max(1, Math.round(len / 0.1)), seed: i * 5 + 3 + k.charCodeAt(0) }) });
+    m.prism(cx + 0.06, cz - 0.03, 0.006, 0, 0.36, [220, 220, 220], 4);
+  },
+  "U-Bahn": (m, cx, cz, f, i) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [204, 198, 184]);
+    m.rect(cx - 0.16, cz - 0.06, cx + 0.16, cz + 0.22, 0.008, [44, 46, 52]);
+    m.box(cx - 0.2, 0, cz - 0.24, cx + 0.2, 0.15, cz - 0.06, [128, 168, 200], { top: [58, 62, 72], deco: { t: "curtain", fl: 1, cols: 4, seed: i } });
+    m.box(cx - 0.22, 0.15, cz - 0.26, cx + 0.22, 0.17, cz + 0.24, [58, 62, 72], { shadow: true });
+    for (const [px, pz] of [[-0.19, 0.21], [0.19, 0.21]]) m.box(cx + px - 0.01, 0, cz + pz - 0.01, cx + px + 0.01, 0.15, cz + pz + 0.01, [80, 84, 92], { shadow: false });
+    m.prism(cx + 0.31, cz + 0.31, 0.008, 0, 0.3, [120, 124, 130], 4);
+    m.box(cx + 0.26, 0.3, cz + 0.3, cx + 0.36, 0.4, cz + 0.32, [31, 95, 191], { deco: { t: "u" } });
+    m.tree(cx - 0.32, cz + 0.3, 0.08, i + 4);
+  },
+  "Industrie": (m, cx, cz, f, i) => {
+    const h = LOT / 2;
+    m.rect(cx - h, cz - h, cx + h, cz + h, 0.004, [128, 128, 126]);
+    const H = 0.22, x0 = cx - 0.38, x1 = cx + 0.22, z0 = cz - 0.3, z1 = cz + 0.3;
+    const metal = [156, 164, 172];
+    m.box(x0, 0, z0, x1, H, z1, metal, { top: false, deco: (k) => ({ t: "panels", gate: k === "s" }) });
+    const teeth = 4, w = (x1 - x0) / teeth;
+    for (let k = 0; k < teeth; k++) {
+      const a = x0 + k * w, b = a + w, H2 = H + 0.1;
+      m.oc = [a + w * 0.6, H + 0.035, cz];
+      m.face([[a, H, z0], [a, H, z1], [b, H2, z1], [b, H2, z0]], [118, 126, 136]);
+      m.face([[b, H, z1], [b, H, z0], [b, H2, z0], [b, H2, z1]], [150, 186, 212]);
+      m.face([[a, H, z0], [b, H, z0], [b, H2, z0]], metal);
+      m.face([[b, H, z1], [a, H, z1], [b, H2, z1]], metal);
+      m.shadows.push([[a, H, z0], [b, H, z0], [b, H, z1], [a, H, z1], [b, H2, z0], [b, H2, z1]]);
+    }
+    m.prism(cx + 0.32, cz - 0.28, 0.045, 0, 0.62, [160, 70, 56], 8, false);
+    m.prism(cx + 0.32, cz - 0.28, 0.046, 0.62, 0.7, [236, 236, 236], 8, false);
+    m.prism(cx + 0.32, cz - 0.28, 0.045, 0.7, 0.86, [160, 70, 56], 8, [40, 40, 44]);
+    for (const pz of [0.06, 0.26]) { m.prism(cx + 0.33, cz + pz, 0.07, 0, 0.3, [202, 206, 210], 10, false); m.cone(cx + 0.33, cz + pz, 0.07, 0.3, 0.37, [180, 184, 190], 10); }
+  },
+};
+
+// ---- Kamera und Szene ----
+const city3d = { raf: 0, anim: null, cache: null, key: "", objs: [] };
+
+function cityCam() {
+  const c = view.city.cam;
+  const eye = [c.dist * Math.cos(c.pitch) * Math.sin(c.yaw), c.dist * Math.sin(c.pitch), c.dist * Math.cos(c.pitch) * Math.cos(c.yaw)];
+  const fwd = norm3(sub3([0, 0.3, 0], eye));
+  const right = norm3(cross3(fwd, [0, 1, 0]));
+  const up = cross3(right, fwd);
+  return { eye, fwd, right, up };
+}
+
+function cityScene() {
+  const n = CityModel.SIZE, v = view.city;
+  const rentPrices = city.cells.filter((c) => BUILDINGS[c.b].rentable).map((c) => c.price);
+  const lo = Math.min(...rentPrices, CityModel.BASE), hi = Math.max(...rentPrices, CityModel.BASE + 1);
+  const key = city.cells.map((c) => c.b + Math.round(c.price / 150)).join("|") + v.heat;
+  if (city3d.key === key) return city3d.cache;
+  const objs = [];
+  for (let i = 0; i < n * n; i++) {
+    const x = i % n, z = Math.floor(i / n);
+    const cx = x - n / 2 + 0.5, cz = z - n / 2 + 0.5;
+    const cell = city.cells[i], info = BUILDINGS[cell.b];
+    const f = info.rentable ? Math.min(Math.max(cell.price / CityModel.BASE, 0.6), 1.9) : 1;
+    const tint = v.heat && info.rentable ? heatColor((cell.price - lo) / ((hi - lo) || 1)) : null;
+    const m = new Mesh(i, cx, cz);
+    BUILDERS[cell.b](m, cx, cz, f, i, tint);
+    m.lot = [[cx - LOT / 2, 0.01, cz - LOT / 2], [cx + LOT / 2, 0.01, cz - LOT / 2], [cx + LOT / 2, 0.01, cz + LOT / 2], [cx - LOT / 2, 0.01, cz + LOT / 2]];
+    objs.push(m);
+  }
+  city3d.key = key;
+  city3d.cache = objs;
+  return objs;
+}
+
+function hull2(pts) {   // konvexe Hülle (x, z) für Schatten
+  const p = pts.slice().sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+  const lower = [], upper = [];
+  for (const q of p) { while (lower.length >= 2 && cr(lower[lower.length - 2], lower[lower.length - 1], q) <= 0) lower.pop(); lower.push(q); }
+  for (let k = p.length - 1; k >= 0; k--) { const q = p[k]; while (upper.length >= 2 && cr(upper[upper.length - 2], upper[upper.length - 1], q) <= 0) upper.pop(); upper.push(q); }
+  return lower.slice(0, -1).concat(upper.slice(0, -1));
+}
+
+function drawCity() {
+  const cv = $("city-canvas");
+  if (!cv) return;
+  wireCityCanvas(cv);
+  const W = cv.clientWidth, H = cv.clientHeight;
+  if (!W || !H) return;
+  const dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(W * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const g = cv.getContext("2d");
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.lineJoin = "round";
+  const night = view.city.night;
+  const cam = cityCam();
+  const focal = (H / 2) / Math.tan(0.29);
+  const toView = (p) => { const d = sub3(p, cam.eye); return [dot3(d, cam.right), dot3(d, cam.up), dot3(d, cam.fwd)]; };
+  const NEAR = 0.3;
+  const toScreen = (q) => [W / 2 + q[0] * focal / q[2], H / 2 - q[1] * focal / q[2]];
+  // Polygon in die Kamera holen, vorne abschneiden, auf den Bildschirm projizieren
+  const project = (pts) => {
+    let poly = pts.map(toView);
+    if (poly.some((q) => q[2] < NEAR)) {
+      const out = [];
+      for (let k = 0; k < poly.length; k++) {
+        const a = poly[k], b = poly[(k + 1) % poly.length];
+        if (a[2] >= NEAR) out.push(a);
+        if ((a[2] >= NEAR) !== (b[2] >= NEAR)) { const t = (NEAR - a[2]) / (b[2] - a[2]); out.push(lerp3(a, b, t)); }
+      }
+      poly = out;
+    }
+    return poly.length >= 3 ? poly.map(toScreen) : null;
+  };
+  const fill = (s, color, stroke = true) => {
+    g.beginPath();
+    g.moveTo(s[0][0], s[0][1]);
+    for (let k = 1; k < s.length; k++) g.lineTo(s[k][0], s[k][1]);
+    g.closePath();
+    g.fillStyle = color;
+    g.fill();
+    if (stroke) { g.strokeStyle = color; g.lineWidth = 0.6; g.stroke(); }
+  };
+  const light = (nrm) => night ? 0.34 + 0.2 * Math.max(0, dot3(nrm, SUN)) : 0.56 + 0.5 * Math.max(0, dot3(nrm, SUN));
+  const groundLight = light([0, 1, 0]);
+
+  // Himmel und Umgebung
+  const sky = g.createLinearGradient(0, 0, 0, H);
+  if (night) { sky.addColorStop(0, "#03050b"); sky.addColorStop(1, "#16203a"); }
+  else { sky.addColorStop(0, "#5d7da8"); sky.addColorStop(1, "#cbd6e3"); }
+  g.fillStyle = sky;
+  g.fillRect(0, 0, W, H);
+  const n = CityModel.SIZE, E = n / 2 + 0.6;
+  const base = project([[-E, 0, -E], [E, 0, -E], [E, 0, E], [-E, 0, E]]);
+  if (base) fill(base, rgbStr([84, 104, 72], groundLight));
+  const road = project([[-n / 2, 0.001, -n / 2], [n / 2, 0.001, -n / 2], [n / 2, 0.001, n / 2], [-n / 2, 0.001, n / 2]]);
+  if (road) fill(road, rgbStr([58, 62, 70], groundLight));
+  // Fahrbahnmarkierung
+  const dash = rgbStr([230, 230, 220], groundLight, 0.7);
+  for (let k = 1; k < n; k++) {
+    const c = k - n / 2;
+    for (let t = -n / 2 + 0.1; t < n / 2; t += 0.28) {
+      const a = project([[c - 0.008, 0.002, t], [c + 0.008, 0.002, t], [c + 0.008, 0.002, t + 0.13], [c - 0.008, 0.002, t + 0.13]]);
+      const b = project([[t, 0.002, c - 0.008], [t + 0.13, 0.002, c - 0.008], [t + 0.13, 0.002, c + 0.008], [t, 0.002, c + 0.008]]);
+      if (a) fill(a, dash, false);
+      if (b) fill(b, dash, false);
+    }
+  }
+
+  const objs = cityScene();
+  for (const o of objs) for (const gf of o.ground) { const s = project(gf.p); if (s) fill(s, rgbStr(gf.col, groundLight)); }
+
+  // Schatten (alle zusammen, damit Überlappungen nicht doppelt dunkel werden)
+  g.beginPath();
+  for (const o of objs) {
+    for (const pts of o.shadows) {
+      const h = hull2(pts.map((p) => [p[0] - SUN[0] * p[1] / SUN[1], p[2] - SUN[2] * p[1] / SUN[1]]));
+      const s = project(h.map(([x, z]) => [x, 0.012, z]));
+      if (!s) continue;
+      g.moveTo(s[0][0], s[0][1]);
+      for (let k = 1; k < s.length; k++) g.lineTo(s[k][0], s[k][1]);
+      g.closePath();
+    }
+  }
+  g.fillStyle = night ? "rgba(0,0,0,0.18)" : "rgba(10,16,30,0.3)";
+  g.fill("nonzero");
+
+  // Gebäude: hinten zuerst (Maler-Algorithmus)
+  const order = objs.map((o) => ({ o, d: toView([o.c[0], o.top * 0.4, o.c[2]])[2] })).sort((a, b) => b.d - a.d);
+  for (const { o } of order) {
+    o.hit = [];
+    const faces = [];
+    for (const f of o.faces) {
+      if (dot3(f.n, sub3(cam.eye, f.m)) <= 0) continue;   // Rückseite
+      faces.push({ f, d: toView(f.m)[2] });
+    }
+    faces.sort((a, b) => b.d - a.d);
+    for (const { f } of faces) {
+      const s = project(f.p);
+      if (!s) continue;
+      const L = light(f.n);
+      fill(s, rgbStr(f.col, L));
+      o.hit.push(s);
+      if (f.deco) drawDeco(g, f, project, L, night);
+    }
+    o.lotScreen = project(o.lot);
+  }
+
+  // Auswahl und Investment
+  const v = view.city;
+  if (v.sel !== null && objs[v.sel] && objs[v.sel].lotScreen) {
+    const s = objs[v.sel].lotScreen;
+    g.beginPath(); g.moveTo(s[0][0], s[0][1]); for (let k = 1; k < s.length; k++) g.lineTo(s[k][0], s[k][1]); g.closePath();
+    g.strokeStyle = "#ffffff"; g.lineWidth = 2.5; g.setLineDash([7, 5]); g.stroke(); g.setLineDash([]);
+  }
+  if (city.investment && objs[city.investment.cell]) {
+    const o = objs[city.investment.cell];
+    const a = project([[o.c[0], o.top + 0.05, o.c[2]], [o.c[0], o.top + 0.05, o.c[2] + 0.001], [o.c[0] + 0.001, o.top + 0.05, o.c[2]]]);
+    const b = project([[o.c[0], o.top + 0.32, o.c[2]], [o.c[0], o.top + 0.32, o.c[2] + 0.001], [o.c[0] + 0.001, o.top + 0.32, o.c[2]]]);
+    if (a && b) {
+      g.strokeStyle = C.green; g.lineWidth = 2; g.beginPath(); g.moveTo(a[0][0], a[0][1]); g.lineTo(b[0][0], b[0][1]); g.stroke();
+      g.fillStyle = C.green; g.beginPath(); g.arc(b[0][0], b[0][1], 7, 0, Math.PI * 2); g.fill();
+      g.fillStyle = "#06291b"; g.font = "bold 9px system-ui"; g.textAlign = "center"; g.fillText("€", b[0][0], b[0][1] + 3);
+    }
+  }
+  city3d.objs = objs;
+}
+
+/** Fenster, Glasfassaden, Paneele und Schilder auf eine Wand malen */
+function drawDeco(g, f, project, L, night) {
+  const d = f.deco, [bl, br, tr, tl] = f.p;
+  const pt = (u, v) => lerp3(lerp3(bl, br, u), lerp3(tl, tr, u), v);
+  const big = project([pt(0, 0), pt(1, 0), pt(1, 1)]);
+  if (!big) return;
+  const size = Math.hypot(big[1][0] - big[0][0], big[1][1] - big[0][1]) + Math.hypot(big[2][0] - big[1][0], big[2][1] - big[1][1]);
+  if (size < 10) return;
+  const quad = (u0, v0, u1, v1, color) => {
+    const s = project([pt(u0, v0), pt(u1, v0), pt(u1, v1), pt(u0, v1)]);
+    if (!s) return;
+    g.beginPath(); g.moveTo(s[0][0], s[0][1]); for (let k = 1; k < 4; k++) g.lineTo(s[k][0], s[k][1]); g.closePath();
+    g.fillStyle = color; g.fill();
+  };
+  const warm = ["rgba(255,214,140,1)", "rgba(255,196,120,1)", "rgba(214,228,255,1)"];
+  const glass = night ? "rgba(24,32,48,1)" : rgbStr(mixRgb([46, 62, 86], [168, 192, 220], 0.25 + 0.5 * Math.max(0, dot3(f.n, SUN))), 1);
+  if (d.t === "win") {
+    for (let fl = 0; fl < d.fl; fl++) {
+      const v0 = fl / d.fl, step = 1 / d.fl;
+      if (d.slabs) quad(-0.02, v0, 1.02, v0 + step * 0.1, rgbStr([236, 234, 228], L));
+      if (fl === 0 && d.shop) { quad(0.05, v0 + step * 0.08, 0.95, v0 + step * 0.78, night ? "rgba(255,226,170,0.95)" : rgbStr([120, 150, 180], L)); continue; }
+      for (let c = 0; c < d.cols; c++) {
+        const u0 = (c + 0.24) / d.cols, u1 = (c + 0.76) / d.cols;
+        if (fl === 0 && d.door && c === Math.floor(d.cols / 2)) { quad(u0, v0, u1, v0 + step * 0.74, rgbStr([96, 62, 44], L)); continue; }
+        const lit = night && rnd01(d.seed + fl * 31, c) < 0.45;
+        quad(u0, v0 + step * 0.3, u1, v0 + step * 0.82, lit ? warm[Math.floor(rnd01(d.seed, fl + c) * 3)] : glass);
+      }
+    }
+  } else if (d.t === "curtain") {
+    if (night) {
+      for (let fl = 0; fl < d.fl; fl++) for (let c = 0; c < d.cols; c++) {
+        if (rnd01(d.seed + fl * 7, c) < 0.38) quad(c / d.cols, fl / d.fl, (c + 1) / d.cols, (fl + 1) / d.fl, "rgba(255,222,160,0.85)");
+      }
+    } else {
+      quad(0, 0.55, 1, 1, "rgba(255,255,255,0.07)");
+    }
+    g.beginPath();
+    for (let k = 1; k < d.fl; k++) { const s = project([pt(0, k / d.fl), pt(1, k / d.fl), pt(1, k / d.fl)]); if (s) { g.moveTo(s[0][0], s[0][1]); g.lineTo(s[1][0], s[1][1]); } }
+    for (let c = 1; c < d.cols; c++) { const s = project([pt(c / d.cols, 0), pt(c / d.cols, 1), pt(c / d.cols, 1)]); if (s) { g.moveTo(s[0][0], s[0][1]); g.lineTo(s[1][0], s[1][1]); } }
+    g.strokeStyle = night ? "rgba(8,12,20,0.8)" : "rgba(26,36,52,0.5)";
+    g.lineWidth = 0.8;
+    g.stroke();
+  } else if (d.t === "panels") {
+    g.beginPath();
+    for (let c = 1; c < 18; c++) { const s = project([pt(c / 18, 0), pt(c / 18, 1), pt(c / 18, 1)]); if (s) { g.moveTo(s[0][0], s[0][1]); g.lineTo(s[1][0], s[1][1]); } }
+    g.strokeStyle = "rgba(40,46,54,0.35)"; g.lineWidth = 0.7; g.stroke();
+    quad(0.05, 0.78, 0.95, 0.9, night ? "rgba(255,220,150,0.7)" : rgbStr([150, 186, 212], L));
+    if (d.gate) quad(0.36, 0, 0.64, 0.62, rgbStr([84, 90, 98], L));
+  } else if (d.t === "u") {
+    const s = project([pt(0.3, 0.78), pt(0.3, 0.4), pt(0.38, 0.26), pt(0.5, 0.22), pt(0.62, 0.26), pt(0.7, 0.4), pt(0.7, 0.78)]);
+    if (!s) return;
+    g.beginPath(); g.moveTo(s[0][0], s[0][1]); for (let k = 1; k < s.length; k++) g.lineTo(s[k][0], s[k][1]);
+    g.strokeStyle = "#ffffff"; g.lineWidth = Math.max(1.2, size * 0.06); g.lineCap = "round"; g.stroke(); g.lineCap = "butt";
+  }
+}
+
+// ---- Bedienung: ziehen = drehen, Mausrad/zwei Finger = zoomen, tippen = auswählen ----
+function requestCityDraw() {
+  if (city3d.raf) return;
+  city3d.raf = requestAnimationFrame(() => { city3d.raf = 0; drawCity(); });
+}
+function cityZoom(k) {
+  const c = view.city.cam;
+  c.dist = Math.max(7, Math.min(22, c.dist * k));
+  requestCityDraw();
+}
+function cityTurn(delta) {
+  const c = view.city.cam;
+  city3d.anim = { to: (city3d.anim ? city3d.anim.to : c.yaw) + delta };
+  cityLoop();
+}
+function cityLoop() {
+  if (city3d.loop) return;
+  const step = () => {
+    city3d.loop = 0;
+    if (!$("city-canvas")) { city3d.anim = null; return; }
+    const c = view.city.cam;
+    let again = false;
+    if (city3d.anim) {
+      c.yaw += (city3d.anim.to - c.yaw) * 0.16;
+      if (Math.abs(city3d.anim.to - c.yaw) < 0.002) { c.yaw = city3d.anim.to; city3d.anim = null; } else again = true;
+    }
+    if (view.city.spin) { c.yaw += 0.0035; again = true; }
+    drawCity();
+    if (again) city3d.loop = requestAnimationFrame(step);
+  };
+  city3d.loop = requestAnimationFrame(step);
+}
+function wireCityCanvas(cv) {
+  if (cv.dataset.wired) return;
+  cv.dataset.wired = "1";
+  const c = view.city.cam;
+  const pts = new Map();
+  let moved = 0, pinch = 0;
+  cv.addEventListener("pointerdown", (e) => {
+    cv.setPointerCapture(e.pointerId);
+    pts.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pts.size === 1) moved = 0;
+    city3d.anim = null;
+  });
+  cv.addEventListener("pointermove", (e) => {
+    if (!pts.has(e.pointerId)) return;
+    const [px, py] = pts.get(e.pointerId);
+    const dx = e.clientX - px, dy = e.clientY - py;
+    pts.set(e.pointerId, [e.clientX, e.clientY]);
+    if (pts.size === 2) {
+      const [a, b] = [...pts.values()];
+      const dist = Math.hypot(a[0] - b[0], a[1] - b[1]);
+      if (pinch) cityZoom(pinch / dist);
+      pinch = dist;
+      moved = 99;
+      return;
+    }
+    moved += Math.abs(dx) + Math.abs(dy);
+    if (moved > 4) {
+      c.yaw -= dx * 0.008;
+      c.pitch = Math.max(0.14, Math.min(1.45, c.pitch + dy * 0.006));
+      cv.classList.add("dragging");
+      requestCityDraw();
+    }
+  });
+  const end = (e, pick) => {
+    if (!pts.has(e.pointerId)) return;
+    pts.delete(e.pointerId);
+    if (pts.size < 2) pinch = 0;
+    cv.classList.remove("dragging");
+    if (pick && moved <= 4 && pts.size === 0) pickCity(cv, e);
+  };
+  cv.addEventListener("pointerup", (e) => end(e, true));
+  cv.addEventListener("pointercancel", (e) => end(e, false));
+  cv.addEventListener("wheel", (e) => { e.preventDefault(); cityZoom(Math.exp(e.deltaY * 0.0012)); }, { passive: false });
+  cv.addEventListener("keydown", (e) => {
+    const k = { ArrowLeft: () => cityTurn(Math.PI / 8), ArrowRight: () => cityTurn(-Math.PI / 8),
+      ArrowUp: () => { c.pitch = Math.min(1.45, c.pitch + 0.08); requestCityDraw(); }, ArrowDown: () => { c.pitch = Math.max(0.14, c.pitch - 0.08); requestCityDraw(); },
+      "+": () => cityZoom(0.9), "-": () => cityZoom(1.1) }[e.key];
+    if (k) { e.preventDefault(); k(); }
+  });
+}
+function pickCity(cv, e) {
+  const r = cv.getBoundingClientRect();
+  const x = e.clientX - r.left, y = e.clientY - r.top;
+  const cam = cityCam();
+  const near = city3d.objs.slice().sort((a, b) => dot3(sub3(a.c, cam.eye), cam.fwd) - dot3(sub3(b.c, cam.eye), cam.fwd));
+  for (const o of near) if ((o.hit || []).some((s) => pointInPolygon(x, y, s))) { cityClick(o.i); return; }
+  for (const o of near) if (o.lotScreen && pointInPolygon(x, y, o.lotScreen)) { cityClick(o.i); return; }
+}
 
 PAGES.city = () => {
   const v = view.city;
   const s = city.stats();
-  const palette = Object.entries(BUILDINGS).map(([name, info]) =>
-    `<button class="tool ${v.tool === name ? "on" : ""}" data-click="${on(() => { v.tool = name; render(); })}">
+  const tools = Object.entries(BUILDINGS).map(([name, info]) =>
+    `<button class="tool ${v.tool === name ? "on" : ""}" title="${esc(info.info)}" data-click="${on(() => { v.tool = name; render(); })}">
       <i style="background:${info.color}"></i><span>${name === "Leer" ? "Abreißen" : name}</span><small>${info.cost} Mio.</small></button>`).join("");
-  const n = CityModel.SIZE;
-  const grid = city.cells.map((c, i) =>
-    `<button class="cell ${i === v.sel ? "sel" : ""}" style="background:${BUILDINGS[c.b].color}" title="${c.b}" data-click="${on(() => cityClick(i))}">${city.investment && city.investment.cell === i ? "★" : ""}</button>`).join("");
 
   let selected = "";
   if (v.sel !== null) {
     const i = v.sel, c = city.cells[i];
     const rentable = BUILDINGS[c.b].rentable;
-    selected = card(`Feld ${i + 1}: ${c.b}`, `
+    selected = card(c.b === "Leer" ? "Freies Grundstück" : c.b, `
       ${row("Preis pro m²", `<b>${fmtEur(c.price)}</b>`)}
-      ${row("Lage-Effekt der Nachbarschaft", `<b>${fmtPct(city.locationScore(i), 1, true)}</b>`)}
-      ${rentable ? row("Kaltmiete pro m² und Monat", `<b>${fmtEur(city.rent(i), 2)}</b>`) + row("80-m²-Wohnung kostet", `<b>${fmtEur(c.price * 80)}</b>`) : ""}
-      ${rentable && !city.investment ? btn("Hier eine 80-m²-Wohnung kaufen (simuliert)", () => {
+      ${row("Lage", `<b>${fmtPct(city.locationScore(i), 1, true)}</b>`)}
+      ${rentable ? row("Miete pro m²", `<b>${fmtEur(city.rent(i), 2)}</b>`) + row("80 m²", `<b>${fmtEur(c.price * 80)}</b>`) : ""}
+      ${rentable && !city.investment ? btn("80 m² kaufen", () => {
         city.investment = { cell: i, buy: city.cells[i].price * 80, sqm: 80, year: city.year, rent: 0 };
         console.log(`Immobilie gekauft: Feld ${i + 1} für ${fmtEur(city.investment.buy)}`);
         render();
-      }, { secondary: true }) : ""}`, { iconName: "city" });
+      }, { small: true }) : ""}`, { iconName: "city" });
   }
 
   const inv = city.investment;
-  let invHtml;
-  if (inv) {
+  const invCard = inv ? card("Dein Investment", (() => {
     const value = city.cells[inv.cell].price * inv.sqm;
     const ret = (value - inv.buy + inv.rent * 0.75) / inv.buy;
-    invHtml = row("Gekauft in Jahr", `<b>${inv.year}</b>`) + row("Kaufpreis", `<b>${fmtEur(inv.buy)}</b>`) +
-      row("Heutiger Wert", `<b>${fmtEur(value)}</b>`) + row("Eingenommene Miete", `<b>${fmtEur(inv.rent)}</b>`) +
-      row("Gesamtrendite (nach 25 % Kosten)", `<b>${change(ret)}</b>`) +
-      btn("Verkaufen", () => { city.investment = null; render(); }, { secondary: true, small: true });
-  } else {
-    invHtml = `<p class="muted">Tippe auf ein Wohn-, Büro- oder Handelsgebäude (mit demselben Werkzeug), um Details zu sehen und dort eine Wohnung zu kaufen.</p>`;
-  }
+    return row("Kaufpreis", `<b>${fmtEur(inv.buy)}</b>`) + row("Wert", `<b>${fmtEur(value)}</b>`) + row("Miete", `<b>${fmtEur(inv.rent)}</b>`) +
+      row("Rendite", `<b>${change(ret)}</b>`) + btn("Verkaufen", () => { city.investment = null; render(); }, { secondary: true, small: true });
+  })(), { iconName: "portfolio" }) : "";
 
   afterRender.push(drawCity);
+  if (v.spin) afterRender.push(cityLoop);
 
-  return screen("Immobilien-Labor", "Baue eine Stadt und sieh, wie Preise und Mieten reagieren.", "SIMULATION", `
+  const chip = (label, on_, fn) => `<button class="chip-btn ${on_ ? "on" : ""}" data-click="${on(fn)}">${label}</button>`;
+  return screen("Immobilien-Labor", "", "SIMULATION", `
     <div class="grid2 wide-left top">
-      ${card(`Deine Stadt – Jahr ${city.year}`, `
-        <canvas id="city-canvas" class="city-canvas" width="${ISO.W}" height="${ISO.H}"></canvas>
-        <div class="btn-row">
-          ${btn("⟲ Drehen", () => { v.rot = (v.rot + 3) % 4; render(); }, { secondary: true, small: true })}
-          ${btn("Drehen ⟳", () => { v.rot = (v.rot + 1) % 4; render(); }, { secondary: true, small: true })}
-          <span class="spacer"></span>${toggle("Heatmap: Preise pro m²", v.heat, (x) => { v.heat = x; render(); })}
-        </div>`, { iconName: "city", trailing: "Höhe = Gebäudetyp × Preisniveau" })}
-      ${card(`Bauen · Budget ${fmtNum(city.budget, 1)} Mio. €`, `
-        <div class="tools">${palette}</div>
-        <p class="caption">${BUILDINGS[v.tool].info}</p>
-        <div class="caption"><b>Stadtplan</b> – tippe ein Feld (oder direkt in die 3D-Stadt):</div>
-        <div class="city-grid" style="grid-template-columns:repeat(${n},1fr)">${grid}</div>`, { iconName: "settings" })}
+      <section class="card city-card">
+        <div class="city-bar">
+          <b>Jahr ${city.year}</b><span class="spacer"></span>
+          ${chip("⟲", false, () => cityTurn(Math.PI / 4))}${chip("⟳", false, () => cityTurn(-Math.PI / 4))}
+          ${chip("⌂", false, () => { Object.assign(v.cam, { yaw: 0.78, pitch: 0.55, dist: 11 }); city3d.anim = null; requestCityDraw(); })}
+          ${chip("Drehen", v.spin, () => { v.spin = !v.spin; render(); })}
+          ${chip("Nacht", v.night, () => { v.night = !v.night; render(); })}
+          ${chip("Preise", v.heat, () => { v.heat = !v.heat; render(); })}
+        </div>
+        <canvas id="city-canvas" class="city-canvas" tabindex="0" title="Ziehen: drehen · Mausrad: zoomen · Tippen: auswählen"></canvas>
+      </section>
+      <div>
+        ${card(`Bauen · ${fmtNum(city.budget, 1)} Mio. €`, `<div class="tools">${tools}</div>`, { iconName: "settings" })}
+        ${card("Zeit & Zinsen", `
+          <div class="btn-row" style="margin-top:0">${btn("+1 Jahr", () => { city.advance(1); render(); }, { small: true })}${btn("+5 Jahre", () => { city.advance(5); render(); }, { secondary: true, small: true })}</div>
+          ${slider("Bauzins", city.rate * 100, 1, 7, 0.25, (x) => { city.rate = x / 100; }, (x) => fmtNum(x, 2) + " %")}`, { iconName: "simulator" })}
+      </div>
     </div>
-    ${selected}
-    ${card("Zeit & Zinsen", `
-      <div class="btn-row">${btn("+1 Jahr", () => { city.advance(1); render(); })}${btn("+5 Jahre", () => { city.advance(5); render(); }, { secondary: true })}</div>
-      ${slider("Bauzins", city.rate * 100, 1, 7, 0.25, (x) => { city.rate = x / 100; }, (x) => fmtNum(x, 2) + " %")}
-      <div class="caption">Höhere Zinsen machen Kredite teurer – Preise sinken (wirkt ab dem nächsten Jahr).</div>`, { iconName: "simulator" })}
-    <div class="tiles">
-      ${tile("Ø Preis pro m²", fmtEur(s.price))}${tile("Ø Miete pro m²", fmtEur(s.rent, 2))}
-      ${tile("Mietrendite (brutto)", fmtPct(s.price ? s.rent * 12 / s.price : 0))}${tile("Einwohner", fmtNum(s.pop, 0))}
+    ${selected || invCard ? `<div class="grid2">${selected}${invCard}</div>` : ""}
+    <div class="tiles four">
+      ${tile("Ø Preis / m²", fmtEur(s.price))}${tile("Ø Miete / m²", fmtEur(s.rent, 2))}
+      ${tile("Mietrendite", fmtPct(s.price ? s.rent * 12 / s.price : 0))}${tile("Einwohner", fmtNum(s.pop, 0))}
       ${tile("Arbeitsplätze", fmtNum(s.jobs, 0))}${tile("Leerstand", fmtPct(s.vacancy))}
-      ${tile("Lebensqualität", `${Math.round(s.quality)} / 100`)}${tile("CO₂-Index", fmtNum(s.co2, 0), "niedriger ist besser")}
+      ${tile("Lebensqualität", `${Math.round(s.quality)} / 100`)}${tile("CO₂-Index", fmtNum(s.co2, 0))}
     </div>
-    ${city.history.length > 1 ? card("Preisentwicklung (Ø Preis pro m²)", lineChart({ series: [{ values: city.history.map((x) => x.price), color: C.purple, area: true }], labels: city.history.map((x, i) => [i, "J" + x.year]).filter((_, i, arr) => arr.length < 14 || i % Math.ceil(arr.length / 12) === 0), h: 200, fmtY: (x) => fmtNum(x, 0) }), { iconName: "simulator" }) : ""}
-    ${card("Dein Immobilien-Investment", invHtml + hint("Jedes Gebäude wirkt auf die Nachbarschaft (Radius 2): U-Bahn +12 %, Park +8 %, Schule +6 %, Industrie −10 % – schwächer mit Entfernung. Dazu kommen Nachfrage (Jobs zu Wohnraum) und Zinsen."), { iconName: "portfolio" })}`);
+    ${city.history.length > 1 ? card("Preis pro m²", lineChart({ series: [{ name: "Ø Preis / m²", values: city.history.map((x) => x.price), color: C.purple, area: true }], labels: city.history.map((x, i) => [i, "J" + x.year]).filter((_, i, arr) => arr.length < 14 || i % Math.ceil(arr.length / 12) === 0), h: 200, W: 1000, fmtY: (x) => fmtNum(x, 0), tipX: (i) => "Jahr " + city.history[i].year, fmtTip: (x) => fmtEur(x) }), { iconName: "simulator" }) : ""}`);
 };
 
 function cityClick(i) {
@@ -2576,119 +3095,10 @@ function cityClick(i) {
   v.sel = i;
   if (city.cells[i].b !== v.tool) {
     const res = city.place(v.tool, i);
-    if (res === "budget") toast("Nicht genug Budget. Spule Zeit vor – Steuereinnahmen füllen das Budget.", "warn");
+    if (res === "budget") toast("Nicht genug Budget.", "warn");
     else if (res === "ok") console.log(`Gebaut: ${v.tool} auf Feld ${i + 1}`);
   }
   render();
-}
-
-function isoView(x, y) {
-  const n = CityModel.SIZE, r = view.city.rot;
-  if (r === 1) return [n - 1 - y, x];
-  if (r === 2) return [n - 1 - x, n - 1 - y];
-  if (r === 3) return [y, n - 1 - x];
-  return [x, y];
-}
-
-function cityShapes() {
-  const n = CityModel.SIZE;
-  const prices = city.cells.filter((c) => BUILDINGS[c.b].rentable).map((c) => c.price);
-  const lo = prices.length ? Math.min(...prices) : CityModel.BASE;
-  const hi = prices.length ? Math.max(...prices) : CityModel.BASE + 1;
-  const shapes = [];
-  for (let i = 0; i < n * n; i++) {
-    const x = i % n, y = Math.floor(i / n);
-    const [vx, vy] = isoView(x, y);
-    const cell = city.cells[i];
-    const info = BUILDINGS[cell.b];
-    let color = info.color;
-    if (view.city.heat && info.rentable) {
-      const t = (cell.price - lo) / ((hi - lo) || 1);
-      color = `rgb(${Math.round(77 + 178 * t)},${Math.round(89 + 140 * t * t)},255)`;
-    }
-    const factor = info.rentable ? Math.min(Math.max(cell.price / CityModel.BASE, 0.5), 2.5) : 1;
-    const h = info.height * factor * ISO.scale;
-    const cx = ISO.ox + (vx - vy) * ISO.tw / 2;
-    const cy = ISO.oy + (vx + vy) * ISO.th / 2;
-    shapes.push({ i, vx, vy, color, h, cx, cy, b: cell.b });
-  }
-  shapes.sort((a, b) => (a.vx + a.vy) - (b.vx + b.vy) || a.vx - b.vx);
-  return shapes;
-}
-
-function shade(color, f) {
-  let r, g, b;
-  if (color.startsWith("#")) { r = parseInt(color.slice(1, 3), 16); g = parseInt(color.slice(3, 5), 16); b = parseInt(color.slice(5, 7), 16); }
-  else [r, g, b] = color.match(/\d+/g).map(Number);
-  return `rgb(${Math.min(255, Math.round(r * f))},${Math.min(255, Math.round(g * f))},${Math.min(255, Math.round(b * f))})`;
-}
-
-function drawCity() {
-  const cv = $("city-canvas");
-  if (!cv) return;
-  const dpr = window.devicePixelRatio || 1;
-  cv.width = ISO.W * dpr;
-  cv.height = ISO.H * dpr;
-  const g = cv.getContext("2d");
-  g.scale(dpr, dpr);
-  const sky = g.createLinearGradient(0, 0, 0, ISO.H);
-  sky.addColorStop(0, "#0b1030");
-  sky.addColorStop(1, "#141a44");
-  g.fillStyle = sky;
-  g.fillRect(0, 0, ISO.W, ISO.H);
-  const { tw, th } = ISO;
-  const poly = (pts, fill, stroke, lw = 1) => {
-    g.beginPath();
-    g.moveTo(pts[0], pts[1]);
-    for (let k = 2; k < pts.length; k += 2) g.lineTo(pts[k], pts[k + 1]);
-    g.closePath();
-    if (fill) { g.fillStyle = fill; g.fill(); }
-    if (stroke) { g.strokeStyle = stroke; g.lineWidth = lw; g.stroke(); }
-  };
-  // Bodenplatte
-  const n = CityModel.SIZE;
-  const c0 = [ISO.ox, ISO.oy - 6, ISO.ox + n * tw / 2 + 8, ISO.oy + n * th / 2, ISO.ox, ISO.oy + n * th + 6, ISO.ox - n * tw / 2 - 8, ISO.oy + n * th / 2];
-  poly(c0, "#10163a", "#262d5c");
-  for (const s of cityShapes()) {
-    const { cx, cy, h, color } = s;
-    const top = [cx, cy - h, cx + tw / 2, cy + th / 2 - h, cx, cy + th - h, cx - tw / 2, cy + th / 2 - h];
-    if (h > 1) {
-      poly([cx - tw / 2, cy + th / 2 - h, cx, cy + th - h, cx, cy + th, cx - tw / 2, cy + th / 2], shade(color, 0.55), "#0b1030");
-      poly([cx + tw / 2, cy + th / 2 - h, cx, cy + th - h, cx, cy + th, cx + tw / 2, cy + th / 2], shade(color, 0.78), "#0b1030");
-      // Fenster als feine Linien
-      if (h > 14 && s.b !== "Park") {
-        g.strokeStyle = "rgba(255,255,255,0.18)";
-        g.lineWidth = 1;
-        for (let yy = 8; yy < h - 4; yy += 8) {
-          g.beginPath(); g.moveTo(cx + 4, cy + th - yy - 1); g.lineTo(cx + tw / 2 - 4, cy + th / 2 - yy + 1); g.stroke();
-          g.beginPath(); g.moveTo(cx - 4, cy + th - yy - 1); g.lineTo(cx - tw / 2 + 4, cy + th / 2 - yy + 1); g.stroke();
-        }
-      }
-    }
-    poly(top, color, s.b === "Leer" ? "#262d5c" : "#0b1030");
-    if (s.b === "Park") {
-      for (const [dx, dy] of [[-8, 2], [9, 6]]) {
-        g.fillStyle = "#3fa57a";
-        g.beginPath(); g.moveTo(cx + dx, cy + th / 2 + dy - 18); g.lineTo(cx + dx + 6, cy + th / 2 + dy); g.lineTo(cx + dx - 6, cy + th / 2 + dy); g.closePath(); g.fill();
-      }
-    }
-    if (s.i === view.city.sel) poly(top, null, "#ffffff", 2);
-    if (city.investment && city.investment.cell === s.i) {
-      g.fillStyle = C.green;
-      g.beginPath(); g.arc(cx, cy - h - 10, 5, 0, Math.PI * 2); g.fill();
-    }
-  }
-  cv.onclick = (ev) => {
-    const rect = cv.getBoundingClientRect();
-    const px = (ev.clientX - rect.left) * ISO.W / rect.width;
-    const py = (ev.clientY - rect.top) * ISO.H / rect.height;
-    const shapes = cityShapes().reverse(); // vorne zuerst prüfen
-    for (const s of shapes) {
-      const { cx, cy, h } = s;
-      const hex = [[cx, cy - h], [cx + tw / 2, cy + th / 2 - h], [cx + tw / 2, cy + th / 2], [cx, cy + th], [cx - tw / 2, cy + th / 2], [cx - tw / 2, cy + th / 2 - h]];
-      if (pointInPolygon(px, py, hex)) { cityClick(s.i); return; }
-    }
-  };
 }
 
 function pointInPolygon(x, y, pts) {
@@ -3354,5 +3764,5 @@ setTimeout(() => start().catch((err) => {
 // EINGEBAUTES DESIGN (automatisch aus styles.css erzeugt – nicht von Hand ändern)
 // =====================================================================
 // INVESTMIND_CSS_START
-var INVESTMIND_CSS = ":root {\n  /* Dunkelmodus \"Schwarz\" (Standard) */\n  --bg-top: #06070b;\n  --bg-bottom: #0a0c12;\n  --side: #08090e;\n  --card: #10131c;\n  --card-raised: #181c28;\n  --card-border: rgba(255, 255, 255, 0.07);\n  --glass: rgba(6, 7, 11, 0.78);\n  --blue: #5b8cff;\n  --purple: #8c5ef5;\n  --lavender: #b8adff;\n  --sky: #73bfff;\n  --gray: #8c96b3;\n  --text: #eef1f8;\n  --text2: #a3abc2;\n  --text3: #6c7590;\n  --green: #3ddc97;\n  --red: #ff5d73;\n  --yellow: #ffc759;\n  --accent: linear-gradient(90deg, var(--blue), var(--purple));\n  --glow: 0 0 0 1px rgba(91, 140, 255, 0.18), 0 12px 32px rgba(0, 0, 0, 0.45);\n  --radius: 16px;\n  --sidebar: 248px;\n  color-scheme: dark;\n  font-size: 15px;\n}\n/* Alternative: das frühere Nachtblau */\nhtml[data-theme=\"nachtblau\"] {\n  --bg-top: #090e24; --bg-bottom: #121536; --side: #090e24; --card: #161d42; --card-raised: #1f2654;\n  --card-border: rgba(255, 255, 255, 0.08); --glass: rgba(9, 14, 36, 0.78);\n  --text: #ffffff; --text2: #a8b3d4; --text3: #7a85a8; --green: #5cdba8; --red: #ff7380;\n}\nhtml.simple { font-size: 18px; }\n\n* { box-sizing: border-box; }\nhtml, body { margin: 0; height: 100%; }\nbody {\n  font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", system-ui, Roboto, \"Helvetica Neue\", Arial, sans-serif;\n  color: var(--text);\n  background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));\n  -webkit-font-smoothing: antialiased;\n  overflow: hidden;\n}\nbutton { font: inherit; color: inherit; }\nh1, h2, h3, p { margin: 0; }\np { line-height: 1.45; margin: 6px 0; }\nb { font-weight: 650; }\n\n/* ---------- Grundaufbau ---------- */\n#app { display: grid; grid-template-columns: var(--sidebar) 1fr; height: 100vh; }\n#sidebar {\n  background: var(--side);\n  border-right: 1px solid var(--card-border);\n  overflow-y: auto;\n  padding: 14px 12px 20px;\n  display: flex; flex-direction: column;\n}\n#detail { overflow-y: auto; position: relative; scroll-behavior: auto; }\n#screen { max-width: 1720px; margin: 0 auto; padding: 4px 28px 40px; }\n#tabbar { display: none; }\n\n/* ---------- Seitenleiste (wie iPadOS) ---------- */\n.brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 14px; }\n.brand-icon {\n  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;\n  background: var(--accent); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35);\n}\n.brand-icon .ic { width: 24px; height: 24px; color: #fff; }\n.brand-icon.big { width: 72px; height: 72px; border-radius: 20px; margin: 0 auto 14px; }\n.brand-icon.big .ic { width: 40px; height: 40px; }\n.brand-name { font-size: 1.25rem; font-weight: 700; }\n.brand-claim { font-size: 0.72rem; color: var(--text2); }\n.side-group { font-size: 0.8rem; font-weight: 650; color: var(--text3); padding: 14px 10px 4px; }\n.side-item {\n  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;\n  background: none; border: 0; padding: 8px 10px; border-radius: 10px; cursor: pointer;\n}\n.side-item:hover { background: rgba(255, 255, 255, 0.05); }\n.side-item.on { background: var(--blue); }\n.side-icon { width: 28px; height: 28px; display: grid; place-items: center; color: var(--lavender); flex: none; }\n.side-item.on .side-icon { color: #fff; }\n.side-icon .ic { width: 20px; height: 20px; }\n.side-text { display: flex; flex-direction: column; font-size: 0.97rem; }\n.side-text small { font-size: 0.75rem; color: var(--text2); margin-top: 1px; }\n.side-item.on .side-text small { color: rgba(255, 255, 255, 0.85); }\n.side-footer { margin-top: auto; padding: 22px 10px 0; }\n.quote { font-size: 0.75rem; font-style: italic; color: var(--text3); margin-top: 8px; line-height: 1.4; }\n\n/* ---------- Navigationsleiste oben ---------- */\n#navbar {\n  position: sticky; top: 0; z-index: 5; height: 50px;\n  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 14px;\n  background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);\n  border-bottom: 1px solid var(--card-border);\n}\n.nav-right { display: flex; align-items: center; gap: 6px; }\n.clock { color: var(--text3); margin-right: 10px; }\n.nav-title { font-weight: 650; font-size: 1rem; }\n.nav-right { justify-self: end; font-size: 0.8rem; color: var(--text2); }\n.live-dot { color: var(--green); animation: pulse 2s infinite; }\n@keyframes pulse { 50% { opacity: 0.35; } }\n.nav-back, .nav-menu {\n  display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; cursor: pointer;\n  color: var(--sky); font-size: 1rem; padding: 6px 4px;\n}\n.nav-back .ic { width: 20px; height: 20px; }\n.nav-menu { display: none; }\n.nav-menu .ic { width: 22px; height: 22px; }\n\n/* ---------- Bildschirm-Kopf ---------- */\n.screen-head { padding: 18px 0 14px; }\n.title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\nh1 { font-size: 2.2rem; font-weight: 750; letter-spacing: -0.02em; }\nh2 { font-size: 1.4rem; font-weight: 700; margin-bottom: 10px; }\n.subtitle { color: var(--text2); font-size: 1rem; margin-top: 4px; }\n.badge {\n  font-size: 0.68rem; font-weight: 750; letter-spacing: 0.06em; padding: 4px 10px;\n  border-radius: 999px; border: 1px solid;\n}\n.footnote { color: var(--text3); font-size: 0.75rem; margin-top: 18px; }\n\n/* ---------- Karten ---------- */\n.card {\n  background: linear-gradient(180deg, rgba(255, 255, 255, 0.018), rgba(255, 255, 255, 0)) , var(--card);\n  border: 1px solid var(--card-border); border-radius: var(--radius);\n  padding: 16px; margin-bottom: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);\n  min-width: 0;\n}\n.card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }\n.card-head h3 { font-size: 1.05rem; font-weight: 650; }\n.card-head .ic { width: 18px; height: 18px; flex: none; }\n.trailing { font-size: 0.78rem; color: var(--text2); }\n.spacer { flex: 1; }\n.ic.lav, .lav { color: var(--lavender); }\n\n.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }\n.grid2 > .card { margin-bottom: 0; }\n.grid2 { margin-bottom: 16px; }\n.grid2.wide-left { grid-template-columns: 1.6fr 1fr; }\n.grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }\n.grid3 > .card { margin-bottom: 0; }\n.grid3.wide-mid { grid-template-columns: 1.05fr 1fr 1fr; }\n.grid-main { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(300px, 1fr); gap: 16px; align-items: start; }\n.rail { position: sticky; top: 96px; }\n.grid2.top { align-items: start; }\n\n.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tiles.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }\n.tiles.inner { margin: 14px 0 0; }\n.tiles.inner .tile { background: var(--card-raised); }\n.tile {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 16px; padding: 14px 16px;\n}\n#sim-tiles .tiles { margin: 12px 0 0; }\n#sim-tiles .tile { background: var(--card-raised); }\n.tile-label { font-size: 0.8rem; color: var(--text2); }\n.tile-value { font-size: 1.45rem; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.tile-sub { font-size: 0.78rem; color: var(--text3); margin-top: 3px; }\n\n/* ---------- Text & Farben ---------- */\n.caption { font-size: 0.8rem; color: var(--text2); line-height: 1.4; }\n.muted { color: var(--text3); }\n.pos { color: var(--green); }\n.neg { color: var(--red); }\n.warn-text { color: var(--yellow); }\n.mono, .code, .console { font-family: \"SF Mono\", ui-monospace, Menlo, Consolas, \"Liberation Mono\", monospace; }\n.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }\n.row .right { text-align: right; }\n.check { padding: 4px 0; }\n\n/* ---------- Knöpfe ---------- */\n.btn {\n  border: 0; border-radius: 12px; padding: 10px 16px; cursor: pointer; font-weight: 600; font-size: 0.95rem;\n  transition: transform 0.08s ease, filter 0.15s ease;\n}\n.btn:active { transform: scale(0.97); }\n.btn.primary { background: var(--accent); color: #fff; box-shadow: 0 6px 16px rgba(77, 125, 255, 0.28); }\n.btn.secondary { background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); }\n.btn:hover { filter: brightness(1.1); }\n.btn.small { padding: 7px 12px; font-size: 0.85rem; border-radius: 10px; }\n.btn.round { width: 32px; height: 32px; padding: 0; border-radius: 50%; }\n.btn.wide { min-width: 240px; padding: 14px 24px; font-size: 1.05rem; }\n.btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; transform: none; }\n.btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }\n.btn-row.end { justify-content: flex-end; }\n.btn-row.center { justify-content: center; }\n\n.segmented {\n  display: inline-flex; flex-wrap: wrap; background: rgba(255, 255, 255, 0.06); border-radius: 10px; padding: 3px; gap: 2px;\n}\n.segmented button {\n  border: 0; background: none; padding: 6px 14px; border-radius: 8px; cursor: pointer; color: var(--text2); font-size: 0.9rem;\n}\n.segmented button.on { background: var(--card-raised); color: #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); font-weight: 600; }\n\n/* ---------- Eingaben ---------- */\n.input {\n  background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); border-radius: 10px;\n  padding: 10px 12px; font: inherit; width: 100%; outline: none;\n}\n.input:focus { border-color: var(--purple); box-shadow: 0 0 0 3px rgba(140, 94, 245, 0.25); }\n.input:disabled { opacity: 0.55; }\nselect.input { cursor: pointer; }\n.input-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }\n.input-row .input { flex: 1; min-width: 140px; width: auto; }\n.unit { color: var(--text2); margin-right: 6px; }\n.field { display: block; margin: 10px 0; }\n.field > span { display: block; font-size: 0.82rem; color: var(--text2); margin-bottom: 6px; }\n.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 16px; align-items: end; }\n\n.slider { margin: 10px 0 12px; }\n.slider-head { display: flex; justify-content: space-between; font-size: 0.88rem; color: var(--text2); margin-bottom: 4px; }\n.slider-head b { color: var(--text); font-variant-numeric: tabular-nums; }\ninput[type=\"range\"] { width: 100%; accent-color: var(--purple); cursor: pointer; }\n\n.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; cursor: pointer; }\n.switch {\n  appearance: none; -webkit-appearance: none; width: 50px; height: 30px; border-radius: 999px; flex: none;\n  background: rgba(255, 255, 255, 0.16); position: relative; cursor: pointer; transition: background 0.2s;\n}\n.switch::after {\n  content: \"\"; position: absolute; top: 2px; left: 2px; width: 26px; height: 26px; border-radius: 50%;\n  background: #fff; transition: transform 0.2s; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);\n}\n.switch:checked { background: var(--green); }\n.switch:checked::after { transform: translateX(20px); }\n\n/* ---------- Fortschritt ---------- */\n.progress { height: 8px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; margin: 6px 0; }\n.progress > div { height: 100%; background: var(--accent); border-radius: 999px; }\n.progress.big { height: 12px; }\n\n/* ---------- Listen (wie List in SwiftUI) ---------- */\n.list { display: flex; flex-direction: column; }\n.list-row {\n  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;\n  background: none; border: 0; border-bottom: 1px solid var(--card-border); padding: 10px 4px; cursor: pointer;\n}\n.list-row:last-child { border-bottom: 0; }\n.list-row:hover { background: rgba(255, 255, 255, 0.03); }\n.list-row .grow { flex: 1; display: flex; flex-direction: column; min-width: 0; }\n.list-row small { color: var(--text3); font-size: 0.78rem; margin-top: 2px; }\n.list-row .num { font-variant-numeric: tabular-nums; min-width: 92px; text-align: right; }\n.list-row .chg { min-width: 96px; font-size: 0.88rem; }\n.chev { color: var(--text3); font-size: 1.3rem; }\n.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }\n.spark { width: 110px; height: 32px; flex: none; }\n\n/* ---------- Diagramme ---------- */\n.chart { width: 100%; height: auto; display: block; }\n.chart .grid { stroke: rgba(255, 255, 255, 0.07); stroke-width: 1; }\n.chart .zero { stroke: rgba(255, 255, 255, 0.4); stroke-width: 1.2; stroke-dasharray: 4 4; }\n.chart .axis { fill: var(--text3); font-size: 13px; }\n.chart .bar-val { fill: var(--text); font-size: 13px; font-weight: 600; }\n.donut-wrap { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\n.donut-small { fill: var(--text2); font-size: 11px; }\n.donut-big { fill: var(--text); font-size: 17px; font-weight: 700; }\n.legends { flex: 1; min-width: 180px; }\n.legend { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 0.88rem; }\n.legend b, .legend em { white-space: nowrap; }\n.legend i { width: 10px; height: 10px; border-radius: 3px; }\n.legend em { font-style: normal; color: var(--text3); font-size: 0.8rem; min-width: 70px; text-align: right; }\n.legend-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }\n.legend-line i { width: 14px; height: 4px; border-radius: 2px; display: inline-block; margin-left: 8px; }\n\n/* ---------- Inhalte Übersicht ---------- */\n.goal { margin-bottom: 12px; }\n.news { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--card-border); }\n.news:last-child { border-bottom: 0; }\n.news > i { width: 8px; height: 8px; border-radius: 50%; margin-top: 7px; flex: none; }\n.news p { color: var(--text2); font-size: 0.9rem; margin: 3px 0 0; }\n.cycle { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.cycle-step { background: var(--card-raised); border-radius: 999px; padding: 6px 12px 6px 6px; display: flex; align-items: center; gap: 8px; font-size: 0.9rem; }\n.cycle-step span { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; font-size: 0.78rem; font-weight: 700; }\n.cycle-arrow { color: var(--text3); }\n\n.banner { display: flex; gap: 10px; padding: 12px 14px; border-radius: 14px; margin-bottom: 16px; font-size: 0.9rem; line-height: 1.45; }\n.banner.warn { background: rgba(255, 199, 89, 0.1); border: 1px solid rgba(255, 199, 89, 0.3); color: #ffe2a8; }\n.lock { background: rgba(255, 199, 89, 0.1); color: var(--yellow); border-radius: 12px; padding: 10px 12px; margin: 10px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 600; font-size: 0.9rem; }\n.price-big { font-size: 2rem; font-weight: 750; margin-bottom: 8px; }\n.price-big small { font-size: 1rem; font-weight: 500; }\n.calc {\n  background: rgba(184, 173, 255, 0.08); border-radius: 12px; padding: 12px; margin-top: 12px;\n  white-space: pre-line; color: var(--lavender); font-size: 0.88rem; line-height: 1.6;\n}\n.calc b { color: var(--text); }\n.step { display: flex; gap: 12px; padding: 6px 0; }\n.step > span { width: 26px; height: 26px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.8rem; flex: none; }\n.alloc { border-bottom: 1px solid var(--card-border); }\n.alloc .right { display: flex; align-items: center; gap: 6px; }\n.alloc .right b { min-width: 46px; text-align: right; margin-right: 6px; }\n\n/* ---------- Erklärungen (aufklappbar) ---------- */\n.hint { margin-top: 12px; background: rgba(115, 191, 255, 0.07); border-radius: 12px; padding: 10px 12px; }\n.hint summary { cursor: pointer; color: var(--sky); font-size: 0.88rem; font-weight: 600; display: flex; align-items: center; gap: 6px; list-style: none; }\n.hint summary::-webkit-details-marker { display: none; }\n.hint summary .ic { width: 16px; height: 16px; }\n.hint p { color: var(--text2); font-size: 0.88rem; margin: 8px 0 2px; }\n\n/* ---------- Lernen ---------- */\n.lesson-num { width: 30px; height: 30px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.85rem; flex: none; }\n.lesson-num.done { background: var(--green); color: #0b1030; }\n.lesson-text { white-space: pre-wrap; font-size: 1.05rem; line-height: 1.6; }\n.option .radio { color: var(--lavender); width: 20px; }\n.option.right-answer { background: rgba(92, 219, 168, 0.12); }\n.option.wrong-answer { background: rgba(255, 199, 89, 0.1); }\n\n/* ---------- Krypto-Labor ---------- */\n.blocks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin: 10px 0; }\n.block { background: var(--card-raised); border-radius: 14px; padding: 12px; border: 2px solid; }\n.block.ok { border-color: rgba(92, 219, 168, 0.6); }\n.block.bad { border-color: rgba(255, 115, 128, 0.7); }\n.block .input { margin: 8px 0; background: var(--card); }\n.block .mono { font-size: 0.78rem; word-break: break-all; margin-top: 4px; }\n.code {\n  width: 100%; background: #0b0f26; color: var(--lavender); border: 1px solid var(--card-border); border-radius: 12px;\n  padding: 12px; font-size: 0.9rem; line-height: 1.5; resize: vertical; outline: none;\n}\n.code:focus { border-color: var(--purple); }\n.console-label { font-size: 0.75rem; color: var(--text3); margin: 14px 0 4px; text-transform: uppercase; letter-spacing: 0.08em; }\n.console {\n  background: #05081a; border-radius: 12px; padding: 12px; margin: 0; font-size: 0.85rem; line-height: 1.55;\n  white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow: auto; border: 1px solid var(--card-border);\n}\n.c-echo { color: var(--text3); }\n.c-info { color: var(--text); }\n.c-ok { color: var(--green); }\n.c-err { color: var(--red); }\n.hash-out { margin-top: 10px; color: var(--lavender); word-break: break-all; font-size: 0.95rem; }\n\n/* ---------- Immobilien-Labor ---------- */\n.city-canvas { width: 100%; height: auto; border-radius: 14px; display: block; cursor: pointer; }\n.tools { display: flex; flex-direction: column; gap: 3px; }\n.tool {\n  display: flex; align-items: center; gap: 10px; background: none; border: 1px solid transparent; border-radius: 10px;\n  padding: 6px 8px; cursor: pointer; text-align: left;\n}\n.tool:hover { background: rgba(255, 255, 255, 0.04); }\n.tool.on { background: var(--card-raised); border-color: var(--purple); }\n.tool i { width: 16px; height: 16px; border-radius: 4px; flex: none; }\n.tool span { flex: 1; font-size: 0.92rem; }\n.tool small { color: var(--text3); font-size: 0.78rem; }\n.city-grid { display: grid; gap: 3px; margin-top: 8px; max-width: 260px; }\n.cell { aspect-ratio: 1; border: 2px solid transparent; border-radius: 5px; cursor: pointer; color: var(--green); font-size: 0.7rem; padding: 0; }\n.cell.sel { border-color: #fff; }\n\n/* ---------- Strategie-Labor ---------- */\n.matrix { display: grid; grid-template-columns: auto 1fr 1fr; gap: 8px; margin: 14px 0; max-width: 560px; }\n.m-head { font-size: 0.82rem; color: var(--text2); display: flex; flex-direction: column; justify-content: center; padding: 4px 8px; }\n.m-head b { color: var(--text); }\n.m-cell { background: var(--card-raised); border-radius: 12px; padding: 16px; text-align: center; font-size: 1.2rem; display: flex; flex-direction: column; align-items: center; }\n.m-cell.nash { background: var(--purple); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35); }\n.m-cell small { font-size: 0.72rem; margin-top: 2px; }\n.history { display: flex; flex-wrap: wrap; gap: 3px; margin: 6px 0; align-items: center; }\n.chip { width: 22px; height: 22px; border-radius: 6px; background: var(--card-raised); display: grid; place-items: center; font-size: 0.75rem; }\n.chip.coop { color: var(--green); }\n.sep { width: 8px; }\n\n/* ---------- Assistent ---------- */\n.chat { height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px; margin-bottom: 12px; }\n.bubble { max-width: 75%; padding: 10px 14px; border-radius: 18px; line-height: 1.45; font-size: 0.95rem; }\n.bubble.bot { background: var(--card-raised); align-self: flex-start; border-bottom-left-radius: 6px; }\n.bubble.me { background: var(--blue); align-self: flex-end; border-bottom-right-radius: 6px; }\n.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }\n.chip-btn {\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 7px 12px;\n  cursor: pointer; font-size: 0.85rem; color: var(--text2);\n}\n.chip-btn:hover { color: var(--text); }\n.chip-btn.on { background: rgba(140, 94, 245, 0.25); border-color: var(--purple); color: #fff; }\n\n/* ---------- Dialoge (Sheets) ---------- */\n.sheet-backdrop {\n  position: fixed; inset: 0; z-index: 50; background: rgba(3, 5, 18, 0.6); backdrop-filter: blur(6px);\n  display: grid; place-items: center; padding: 20px; animation: fade 0.18s ease;\n}\n.sheet {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 22px; padding: 22px;\n  width: min(520px, 100%); max-height: calc(100vh - 40px); overflow-y: auto;\n  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); animation: rise 0.22s ease;\n}\n.sheet-text { color: var(--text2); margin-bottom: 8px; }\n.sheet-backdrop.fullscreen { background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom)); backdrop-filter: none; }\n.sheet-backdrop.fullscreen .sheet { background: transparent; border: 0; box-shadow: none; width: min(620px, 100%); }\n.onb { text-align: left; }\n.onb h1 { text-align: center; font-size: 2rem; }\n.onb > .subtitle { text-align: center; margin-bottom: 18px; }\n@keyframes fade { from { opacity: 0; } }\n@keyframes rise { from { transform: translateY(24px); opacity: 0; } }\n\n#toast {\n  position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 30px); opacity: 0; z-index: 60;\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 10px 18px;\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); transition: all 0.25s ease; pointer-events: none; font-weight: 600; max-width: 90vw;\n}\n#toast.show { opacity: 1; transform: translate(-50%, 0); }\n#toast.ok { border-color: rgba(92, 219, 168, 0.5); }\n#toast.warn { border-color: rgba(255, 199, 89, 0.6); color: #ffe2a8; }\n\n/* ---------- Scrollbalken ---------- */\n::-webkit-scrollbar { width: 10px; height: 10px; }\n::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }\n::-webkit-scrollbar-track { background: transparent; }\n\n/* ---------- Mittlere Breite ---------- */\n@media (max-width: 1050px) {\n  .grid2, .grid2.wide-left, .grid3, .grid3.wide-mid { grid-template-columns: 1fr; }\n  .opts { grid-template-columns: 1fr; }\n}\n\n/* =====================================================================\n   NEU: Querformat, Laufband, Tabellen, Nachrichten, Anlegerprofil\n   ===================================================================== */\n\n/* ---------- Logo ---------- */\n.mono-logo { font-weight: 800; font-size: 0.95rem; letter-spacing: 0.02em; color: #fff; }\n.brand-icon.big .mono-logo { font-size: 1.6rem; }\n.brand-name { letter-spacing: -0.01em; }\n\n/* ---------- Laufband mit Live-Kursen ---------- */\n#ticker {\n  position: sticky; top: 50px; z-index: 4; height: 34px; overflow: hidden; white-space: nowrap;\n  background: rgba(10, 12, 18, 0.9); border-bottom: 1px solid var(--card-border); font-size: 0.82rem;\n  mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);\n}\n.ticker-track { display: inline-flex; gap: 34px; padding: 8px 0; animation: ticker 70s linear infinite; }\n#ticker:hover .ticker-track { animation-play-state: paused; }\n.tick { font-variant-numeric: tabular-nums; color: var(--text2); }\n.tick b { color: var(--text); margin-right: 4px; }\n@keyframes ticker { to { transform: translateX(-50%); } }\n\n/* ---------- Diagramme: Maus-Info ---------- */\n.chart-wrap { position: relative; }\n.chart .cross { stroke: rgba(255, 255, 255, 0.35); stroke-width: 1; stroke-dasharray: 3 3; }\n.chart .cross-dot { stroke: var(--bg-top); stroke-width: 2; }\n.chart-tip {\n  position: absolute; top: 6px; left: 0; transform: translateX(14px); pointer-events: none; opacity: 0;\n  background: rgba(16, 19, 28, 0.96); border: 1px solid var(--card-border); border-radius: 10px; padding: 8px 10px;\n  font-size: 0.8rem; min-width: 170px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); transition: opacity 0.1s; z-index: 3;\n}\n.chart-tip.on { opacity: 1; }\n.chart-tip.flip { transform: translateX(calc(-100% - 14px)); }\n.tip-h { color: var(--text3); margin-bottom: 4px; }\n.tip-row { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: center; padding: 1px 0; }\n.tip-row i { width: 8px; height: 8px; border-radius: 2px; }\n.tip-row b { font-variant-numeric: tabular-nums; }\n.chart-foot { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 0.88rem; }\n.chart-foot .toggle-row { padding: 0; gap: 10px; font-size: 0.85rem; color: var(--text2); }\n.card-head .trailing .segmented button { padding: 4px 10px; font-size: 0.8rem; }\n.price-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\n\n/* ---------- Depot-Heatmap ---------- */\n.heatmap { display: flex; flex-wrap: wrap; gap: 6px; }\n.hm {\n  border: 0; border-radius: 10px; min-height: 74px; padding: 10px; cursor: pointer; text-align: left;\n  display: flex; flex-direction: column; justify-content: space-between; color: #fff;\n}\n.hm b { font-size: 0.95rem; }\n.hm span { font-variant-numeric: tabular-nums; font-weight: 650; }\n.hm small { opacity: 0.75; font-size: 0.72rem; }\n.hm:hover { filter: brightness(1.15); }\n\n/* ---------- Positions-Tabelle ---------- */\n.table-wrap { overflow-x: auto; margin: 0 -4px; }\n.ptable { width: 100%; border-collapse: collapse; font-size: 0.9rem; font-variant-numeric: tabular-nums; }\n.ptable th { text-align: left; font-weight: 600; color: var(--text3); font-size: 0.78rem; padding: 0 8px 8px; white-space: nowrap; border-bottom: 1px solid var(--card-border); }\n.ptable th.r, .ptable td.r { text-align: right; }\n.th { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 2px 0; }\n.th.on, .th:hover { color: var(--text); }\n.ptable td { padding: 9px 8px; border-bottom: 1px solid var(--card-border); white-space: nowrap; }\n.ptable td small { display: block; color: var(--text3); font-size: 0.74rem; margin-left: 18px; }\n.ptable tr.click { cursor: pointer; }\n.ptable tr.click:hover td { background: rgba(255, 255, 255, 0.025); }\n.ptable tfoot td { border-bottom: 0; padding-top: 12px; }\n.ptable .spark { width: 90px; height: 26px; vertical-align: middle; }\n.wbar { display: inline-block; width: 46px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.08); margin-right: 8px; vertical-align: middle; overflow: hidden; }\n.wbar > div { height: 100%; background: var(--accent); }\n\n/* ---------- Kennzahlen, Rebalancing, Korrelation, Sparpläne ---------- */\n.metric { padding: 7px 0; border-bottom: 1px solid var(--card-border); }\n.metric:last-child { border-bottom: 0; }\n.metric .row { padding: 0; }\n.rebal { padding: 6px 0; }\n.rebal .row { padding: 0 0 4px; font-size: 0.9rem; }\n.dual { position: relative; height: 8px; background: rgba(255, 255, 255, 0.06); border-radius: 4px; }\n.dual .now { height: 100%; border-radius: 4px; opacity: 0.9; }\n.goalmark { position: absolute; top: -4px; width: 2px; height: 16px; background: #fff; border-radius: 1px; box-shadow: 0 0 6px rgba(255, 255, 255, 0.6); }\n.corr { display: grid; gap: 3px; font-size: 0.75rem; margin-bottom: 8px; }\n.corr-h { color: var(--text3); text-align: center; align-self: end; padding-bottom: 2px; }\n.corr-h.left { text-align: left; align-self: center; }\n.corr-c { border-radius: 6px; text-align: center; padding: 9px 0; font-variant-numeric: tabular-nums; color: #fff; }\n.input.mini { width: 84px; min-width: 0; flex: none; padding: 6px 8px; text-align: right; }\n.plan { border-bottom: 1px solid var(--card-border); }\n.plan .right { display: flex; align-items: center; gap: 6px; }\n\n/* ---------- Nachrichten ---------- */\n.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; position: sticky; top: 96px; z-index: 3; }\n.toolbar .search { flex: 1; min-width: 200px; width: auto; }\n.toolbar .btn .ic { width: 16px; height: 16px; vertical-align: -3px; }\n.news-status { width: 100%; font-size: 0.82rem; color: var(--text2); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.live-pill { background: rgba(61, 220, 151, 0.15); color: var(--green); border: 1px solid rgba(61, 220, 151, 0.4); border-radius: 999px; padding: 1px 8px; font-size: 0.68rem; font-weight: 800; letter-spacing: 0.06em; }\n.badge-demo { background: rgba(255, 199, 89, 0.12); color: var(--yellow); border-radius: 999px; padding: 1px 8px; font-size: 0.68rem; font-weight: 800; }\n.news-card { background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }\n.news-card:hover { border-color: rgba(91, 140, 255, 0.35); }\n.news-meta { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text2); flex-wrap: wrap; }\n.news-meta > i { width: 8px; height: 8px; border-radius: 50%; flex: none; }\n.news-title { font-size: 1.08rem; font-weight: 650; margin: 8px 0 4px; line-height: 1.35; }\n.news-title a, .news a { color: var(--text); text-decoration: none; }\n.news-title a:hover, .news a:hover { color: var(--sky); text-decoration: underline; }\n.news-sum { color: var(--text2); font-size: 0.92rem; }\n.news-mean { font-size: 0.88rem; color: var(--text2); background: rgba(184, 173, 255, 0.06); border-radius: 10px; padding: 8px 10px; margin-top: 8px; }\n.affects { font-size: 0.82rem; color: var(--text2); margin-top: 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.pill { background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 2px 9px; font-size: 0.74rem; color: var(--text2); }\n.pill.en { color: var(--sky); }\n.pill.topic { cursor: pointer; font: inherit; font-size: 0.74rem; }\n.pill.topic:hover { color: var(--text); border-color: var(--purple); }\n.mood-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin: 4px 0 8px; background: rgba(255, 255, 255, 0.06); }\n.mood-bar .g { background: var(--green); } .mood-bar .n { background: var(--gray); opacity: 0.5; } .mood-bar .r { background: var(--red); }\n.topic-row { display: grid; grid-template-columns: 1fr 90px 26px; align-items: center; gap: 8px; width: 100%; background: none; border: 0; padding: 5px 4px; border-radius: 8px; cursor: pointer; font-size: 0.88rem; text-align: left; }\n.topic-row:hover, .topic-row.on { background: rgba(140, 94, 245, 0.14); }\n.topic-row b { text-align: right; font-variant-numeric: tabular-nums; }\n.tbar { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }\n.tbar > div { height: 100%; background: var(--accent); }\n\n/* ---------- Anlegerprofil ---------- */\n.quiz { padding: 22px; }\n.quiz-top { display: flex; align-items: center; gap: 8px; }\n.quiz-q { font-size: 1.5rem; line-height: 1.3; margin: 18px 0 14px; }\n.opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }\n.opt {\n  display: flex; align-items: center; gap: 12px; text-align: left; background: var(--card-raised); border: 1px solid var(--card-border);\n  border-radius: 14px; padding: 14px; cursor: pointer; font-size: 0.98rem; transition: border-color 0.15s, transform 0.08s;\n}\n.opt:hover { border-color: var(--purple); }\n.opt:active { transform: scale(0.98); }\n.opt.on { border-color: var(--purple); background: rgba(140, 94, 245, 0.2); }\n.opt-k { width: 28px; height: 28px; border-radius: 8px; background: rgba(255, 255, 255, 0.07); display: grid; place-items: center; font-weight: 800; flex: none; font-size: 0.85rem; }\n.opt.on .opt-k { background: var(--accent); }\n.intro-psy { display: flex; gap: 20px; align-items: flex-start; }\n.big-emoji { font-size: 4rem; line-height: 1; }\n.radar { width: 100%; max-width: 420px; display: block; margin: 0 auto; }\n.radar-ring { fill: none; stroke: rgba(255, 255, 255, 0.08); }\n.radar-area { fill: rgba(140, 94, 245, 0.35); stroke: var(--purple); stroke-width: 2; }\n.radar-dot { fill: var(--lavender); }\n.radar-label { fill: var(--text2); font-size: 14px; }\n.type-card .card-head h3 { font-size: 1.3rem; }\n.kv { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; border-bottom: 1px solid var(--card-border); }\n.kv span { font-size: 0.8rem; color: var(--text2); }\n.scroll-card { max-height: 440px; overflow-y: auto; }\n.rscale { display: grid; grid-template-columns: 90px 1fr 34px; align-items: center; gap: 10px; margin: 8px 0; font-size: 0.88rem; }\n.rtrack { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }\n.rfill { height: 100%; border-radius: 5px; }\n.rscale b { text-align: right; }\n.lambda { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }\n.lambda-v { font-size: 2.4rem; font-weight: 800; background: var(--accent); -webkit-background-clip: text; background-clip: text; color: transparent; min-width: 70px; }\n.bias { background: rgba(255, 199, 89, 0.05); border: 1px solid rgba(255, 199, 89, 0.18); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }\n.bias .btn { margin-top: 4px; }\n.rule { border-bottom: 1px solid var(--card-border); font-size: 0.92rem; }\n\n/* ---------- Hinweis im Hochformat ---------- */\n#rotate-hint { display: none; }\n@media (orientation: portrait) {\n  #rotate-hint {\n    display: flex; align-items: center; gap: 8px; position: fixed; left: 12px; right: 12px; top: 12px; z-index: 70;\n    background: rgba(140, 94, 245, 0.95); color: #fff; border-radius: 12px; padding: 10px 12px; font-size: 0.88rem;\n    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);\n  }\n  #rotate-hint span { font-size: 1.3rem; }\n  #rotate-hint button { margin-left: auto; background: none; border: 0; color: #fff; font-size: 1.1rem; cursor: pointer; }\n}\n\n/* ---------- Querformat: mittlere Breite → schmale Seitenleiste mit Symbolen ---------- */\n@media (max-width: 1360px) and (min-width: 761px) {\n  :root { --sidebar: 76px; }\n  #sidebar { padding: 12px 8px; align-items: center; }\n  .brand { padding: 4px 0 10px; }\n  .brand-text, .side-group, .side-text, .side-footer { display: none; }\n  .side-item { justify-content: center; padding: 9px; width: 52px; }\n  .side-icon .ic { width: 22px; height: 22px; }\n  .tiles.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@media (max-width: 1200px) {\n  .grid3, .grid3.wide-mid { grid-template-columns: 1fr 1fr; }\n  .grid-main { grid-template-columns: 1fr; }\n  .rail { position: static; }\n}\n\n/* ---------- Schmales Fenster: wie iPhone (Reiterleiste unten) ---------- */\n@media (max-width: 760px) {\n  #app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }\n  #sidebar {\n    position: fixed; inset: 0; z-index: 20; width: 100%; transform: translateX(-100%); padding-bottom: 84px;\n    transition: transform 0.25s ease; border-right: 0;\n  }\n  body.menu-open #sidebar { transform: none; }\n  #screen { padding: 4px 16px 30px; }\n  h1 { font-size: 1.8rem; }\n  .nav-menu { display: inline-flex; }\n  #tabbar {\n    display: grid; grid-template-columns: repeat(5, 1fr); z-index: 25;\n    background: var(--glass); backdrop-filter: blur(18px); border-top: 1px solid var(--card-border);\n    padding: 6px 4px 8px;\n  }\n  #tabbar button { background: none; border: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 0.68rem; color: var(--text3); cursor: pointer; }\n  #tabbar button .ic { width: 24px; height: 24px; }\n  #tabbar button.on { color: var(--sky); }\n  .list-row .spark, .list-row .chg { display: none; }\n  .tiles, .tiles.six { grid-template-columns: 1fr 1fr; }\n  .tile-value { font-size: 1.15rem; }\n  #ticker { top: 50px; }\n  .toolbar, .rail { position: static; }\n  .intro-psy { flex-direction: column; }\n}\n";
+var INVESTMIND_CSS = ":root {\n  /* Dunkelmodus \"Schwarz\" (Standard) */\n  --bg-top: #06070b;\n  --bg-bottom: #0a0c12;\n  --side: #08090e;\n  --card: #10131c;\n  --card-raised: #181c28;\n  --card-border: rgba(255, 255, 255, 0.07);\n  --glass: rgba(6, 7, 11, 0.78);\n  --blue: #5b8cff;\n  --purple: #8c5ef5;\n  --lavender: #b8adff;\n  --sky: #73bfff;\n  --gray: #8c96b3;\n  --text: #eef1f8;\n  --text2: #a3abc2;\n  --text3: #6c7590;\n  --green: #3ddc97;\n  --red: #ff5d73;\n  --yellow: #ffc759;\n  --accent: linear-gradient(90deg, var(--blue), var(--purple));\n  --glow: 0 0 0 1px rgba(91, 140, 255, 0.18), 0 12px 32px rgba(0, 0, 0, 0.45);\n  --radius: 16px;\n  --sidebar: 248px;\n  color-scheme: dark;\n  font-size: 15px;\n}\n/* Alternative: das frühere Nachtblau */\nhtml[data-theme=\"nachtblau\"] {\n  --bg-top: #090e24; --bg-bottom: #121536; --side: #090e24; --card: #161d42; --card-raised: #1f2654;\n  --card-border: rgba(255, 255, 255, 0.08); --glass: rgba(9, 14, 36, 0.78);\n  --text: #ffffff; --text2: #a8b3d4; --text3: #7a85a8; --green: #5cdba8; --red: #ff7380;\n}\nhtml.simple { font-size: 18px; }\n\n* { box-sizing: border-box; }\nhtml, body { margin: 0; height: 100%; }\nbody {\n  font-family: -apple-system, BlinkMacSystemFont, \"SF Pro Text\", \"Segoe UI\", system-ui, Roboto, \"Helvetica Neue\", Arial, sans-serif;\n  color: var(--text);\n  background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom));\n  -webkit-font-smoothing: antialiased;\n  overflow: hidden;\n}\nbutton { font: inherit; color: inherit; }\nh1, h2, h3, p { margin: 0; }\np { line-height: 1.45; margin: 6px 0; }\nb { font-weight: 650; }\n\n/* ---------- Grundaufbau ---------- */\n#app { display: grid; grid-template-columns: var(--sidebar) 1fr; height: 100vh; }\n#sidebar {\n  background: var(--side);\n  border-right: 1px solid var(--card-border);\n  overflow-y: auto;\n  padding: 14px 12px 20px;\n  display: flex; flex-direction: column;\n}\n#detail { overflow-y: auto; position: relative; scroll-behavior: auto; }\n#screen { max-width: 1720px; margin: 0 auto; padding: 4px 28px 40px; }\n#tabbar { display: none; }\n\n/* ---------- Seitenleiste (wie iPadOS) ---------- */\n.brand { display: flex; align-items: center; gap: 10px; padding: 6px 8px 14px; }\n.brand-icon {\n  width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center;\n  background: var(--accent); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35);\n}\n.brand-icon .ic { width: 24px; height: 24px; color: #fff; }\n.brand-icon.big { width: 72px; height: 72px; border-radius: 20px; margin: 0 auto 14px; }\n.brand-icon.big .ic { width: 40px; height: 40px; }\n.brand-name { font-size: 1.25rem; font-weight: 700; }\n.brand-claim { font-size: 0.72rem; color: var(--text2); }\n.side-group { font-size: 0.8rem; font-weight: 650; color: var(--text3); padding: 14px 10px 4px; }\n.side-item {\n  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;\n  background: none; border: 0; padding: 8px 10px; border-radius: 10px; cursor: pointer;\n}\n.side-item:hover { background: rgba(255, 255, 255, 0.05); }\n.side-item.on { background: var(--blue); }\n.side-icon { width: 28px; height: 28px; display: grid; place-items: center; color: var(--lavender); flex: none; }\n.side-item.on .side-icon { color: #fff; }\n.side-icon .ic { width: 20px; height: 20px; }\n.side-text { display: flex; flex-direction: column; font-size: 0.97rem; }\n.side-text small { font-size: 0.75rem; color: var(--text2); margin-top: 1px; }\n.side-item.on .side-text small { color: rgba(255, 255, 255, 0.85); }\n.side-footer { margin-top: auto; padding: 22px 10px 0; }\n.quote { font-size: 0.75rem; font-style: italic; color: var(--text3); margin-top: 8px; line-height: 1.4; }\n\n/* ---------- Navigationsleiste oben ---------- */\n#navbar {\n  position: sticky; top: 0; z-index: 5; height: 50px;\n  display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; padding: 0 14px;\n  background: var(--glass); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);\n  border-bottom: 1px solid var(--card-border);\n}\n.nav-right { display: flex; align-items: center; gap: 6px; }\n.clock { color: var(--text3); margin-right: 10px; }\n.nav-title { font-weight: 650; font-size: 1rem; }\n.nav-right { justify-self: end; font-size: 0.8rem; color: var(--text2); }\n.live-dot { color: var(--green); animation: pulse 2s infinite; }\n@keyframes pulse { 50% { opacity: 0.35; } }\n.nav-back, .nav-menu {\n  display: inline-flex; align-items: center; gap: 2px; background: none; border: 0; cursor: pointer;\n  color: var(--sky); font-size: 1rem; padding: 6px 4px;\n}\n.nav-back .ic { width: 20px; height: 20px; }\n.nav-menu { display: none; }\n.nav-menu .ic { width: 22px; height: 22px; }\n\n/* ---------- Bildschirm-Kopf ---------- */\n.screen-head { padding: 18px 0 14px; }\n.title-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\nh1 { font-size: 2.2rem; font-weight: 750; letter-spacing: -0.02em; }\nh2 { font-size: 1.4rem; font-weight: 700; margin-bottom: 10px; }\n.subtitle { color: var(--text2); font-size: 1rem; margin-top: 4px; }\n.badge {\n  font-size: 0.68rem; font-weight: 750; letter-spacing: 0.06em; padding: 4px 10px;\n  border-radius: 999px; border: 1px solid;\n}\n.footnote { color: var(--text3); font-size: 0.75rem; margin-top: 18px; }\n\n/* ---------- Karten ---------- */\n.card {\n  background: linear-gradient(180deg, rgba(255, 255, 255, 0.018), rgba(255, 255, 255, 0)) , var(--card);\n  border: 1px solid var(--card-border); border-radius: var(--radius);\n  padding: 16px; margin-bottom: 16px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);\n  min-width: 0;\n}\n.card-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }\n.card-head h3 { font-size: 1.05rem; font-weight: 650; }\n.card-head .ic { width: 18px; height: 18px; flex: none; }\n.trailing { font-size: 0.78rem; color: var(--text2); }\n.spacer { flex: 1; }\n.ic.lav, .lav { color: var(--lavender); }\n\n.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }\n.grid2 > .card { margin-bottom: 0; }\n.grid2 { margin-bottom: 16px; }\n.grid2.wide-left { grid-template-columns: 1.6fr 1fr; }\n.grid3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }\n.grid3 > .card { margin-bottom: 0; }\n.grid3.wide-mid { grid-template-columns: 1.05fr 1fr 1fr; }\n.grid-main { display: grid; grid-template-columns: minmax(0, 2.1fr) minmax(300px, 1fr); gap: 16px; align-items: start; }\n.rail { position: sticky; top: 96px; }\n.grid2.top { align-items: start; }\n\n.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-bottom: 16px; }\n.tiles.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }\n.tiles.inner { margin: 14px 0 0; }\n.tiles.inner .tile { background: var(--card-raised); }\n.tile {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 16px; padding: 14px 16px;\n}\n#sim-tiles .tiles { margin: 12px 0 0; }\n#sim-tiles .tile { background: var(--card-raised); }\n.tile-label { font-size: 0.8rem; color: var(--text2); }\n.tile-value { font-size: 1.45rem; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }\n.tile-sub { font-size: 0.78rem; color: var(--text3); margin-top: 3px; }\n\n/* ---------- Text & Farben ---------- */\n.caption { font-size: 0.8rem; color: var(--text2); line-height: 1.4; }\n.muted { color: var(--text3); }\n.pos { color: var(--green); }\n.neg { color: var(--red); }\n.warn-text { color: var(--yellow); }\n.mono, .code, .console { font-family: \"SF Mono\", ui-monospace, Menlo, Consolas, \"Liberation Mono\", monospace; }\n.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 5px 0; }\n.row .right { text-align: right; }\n.check { padding: 4px 0; }\n\n/* ---------- Knöpfe ---------- */\n.btn {\n  border: 0; border-radius: 12px; padding: 10px 16px; cursor: pointer; font-weight: 600; font-size: 0.95rem;\n  transition: transform 0.08s ease, filter 0.15s ease;\n}\n.btn:active { transform: scale(0.97); }\n.btn.primary { background: var(--accent); color: #fff; box-shadow: 0 6px 16px rgba(77, 125, 255, 0.28); }\n.btn.secondary { background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); }\n.btn:hover { filter: brightness(1.1); }\n.btn.small { padding: 7px 12px; font-size: 0.85rem; border-radius: 10px; }\n.btn.round { width: 32px; height: 32px; padding: 0; border-radius: 50%; }\n.btn.wide { min-width: 240px; padding: 14px 24px; font-size: 1.05rem; }\n.btn:disabled { opacity: 0.4; cursor: not-allowed; filter: none; transform: none; }\n.btn-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }\n.btn-row.end { justify-content: flex-end; }\n.btn-row.center { justify-content: center; }\n\n.segmented {\n  display: inline-flex; flex-wrap: wrap; background: rgba(255, 255, 255, 0.06); border-radius: 10px; padding: 3px; gap: 2px;\n}\n.segmented button {\n  border: 0; background: none; padding: 6px 14px; border-radius: 8px; cursor: pointer; color: var(--text2); font-size: 0.9rem;\n}\n.segmented button.on { background: var(--card-raised); color: #fff; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3); font-weight: 600; }\n\n/* ---------- Eingaben ---------- */\n.input {\n  background: var(--card-raised); color: var(--text); border: 1px solid var(--card-border); border-radius: 10px;\n  padding: 10px 12px; font: inherit; width: 100%; outline: none;\n}\n.input:focus { border-color: var(--purple); box-shadow: 0 0 0 3px rgba(140, 94, 245, 0.25); }\n.input:disabled { opacity: 0.55; }\nselect.input { cursor: pointer; }\n.input-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }\n.input-row .input { flex: 1; min-width: 140px; width: auto; }\n.unit { color: var(--text2); margin-right: 6px; }\n.field { display: block; margin: 10px 0; }\n.field > span { display: block; font-size: 0.82rem; color: var(--text2); margin-bottom: 6px; }\n.form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 0 16px; align-items: end; }\n\n.slider { margin: 10px 0 12px; }\n.slider-head { display: flex; justify-content: space-between; font-size: 0.88rem; color: var(--text2); margin-bottom: 4px; }\n.slider-head b { color: var(--text); font-variant-numeric: tabular-nums; }\ninput[type=\"range\"] { width: 100%; accent-color: var(--purple); cursor: pointer; }\n\n.toggle-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; cursor: pointer; }\n.switch {\n  appearance: none; -webkit-appearance: none; width: 50px; height: 30px; border-radius: 999px; flex: none;\n  background: rgba(255, 255, 255, 0.16); position: relative; cursor: pointer; transition: background 0.2s;\n}\n.switch::after {\n  content: \"\"; position: absolute; top: 2px; left: 2px; width: 26px; height: 26px; border-radius: 50%;\n  background: #fff; transition: transform 0.2s; box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);\n}\n.switch:checked { background: var(--green); }\n.switch:checked::after { transform: translateX(20px); }\n\n/* ---------- Fortschritt ---------- */\n.progress { height: 8px; background: rgba(255, 255, 255, 0.08); border-radius: 999px; overflow: hidden; margin: 6px 0; }\n.progress > div { height: 100%; background: var(--accent); border-radius: 999px; }\n.progress.big { height: 12px; }\n\n/* ---------- Listen (wie List in SwiftUI) ---------- */\n.list { display: flex; flex-direction: column; }\n.list-row {\n  display: flex; align-items: center; gap: 12px; width: 100%; text-align: left;\n  background: none; border: 0; border-bottom: 1px solid var(--card-border); padding: 10px 4px; cursor: pointer;\n}\n.list-row:last-child { border-bottom: 0; }\n.list-row:hover { background: rgba(255, 255, 255, 0.03); }\n.list-row .grow { flex: 1; display: flex; flex-direction: column; min-width: 0; }\n.list-row small { color: var(--text3); font-size: 0.78rem; margin-top: 2px; }\n.list-row .num { font-variant-numeric: tabular-nums; min-width: 92px; text-align: right; }\n.list-row .chg { min-width: 96px; font-size: 0.88rem; }\n.chev { color: var(--text3); font-size: 1.3rem; }\n.dot { width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none; }\n.spark { width: 110px; height: 32px; flex: none; }\n\n/* ---------- Diagramme ---------- */\n.chart { width: 100%; height: auto; display: block; }\n.chart .grid { stroke: rgba(255, 255, 255, 0.07); stroke-width: 1; }\n.chart .zero { stroke: rgba(255, 255, 255, 0.4); stroke-width: 1.2; stroke-dasharray: 4 4; }\n.chart .axis { fill: var(--text3); font-size: 13px; }\n.chart .bar-val { fill: var(--text); font-size: 13px; font-weight: 600; }\n.donut-wrap { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }\n.donut-small { fill: var(--text2); font-size: 11px; }\n.donut-big { fill: var(--text); font-size: 17px; font-weight: 700; }\n.legends { flex: 1; min-width: 180px; }\n.legend { display: grid; grid-template-columns: 12px 1fr auto auto; gap: 8px; align-items: center; padding: 4px 0; font-size: 0.88rem; }\n.legend b, .legend em { white-space: nowrap; }\n.legend i { width: 10px; height: 10px; border-radius: 3px; }\n.legend em { font-style: normal; color: var(--text3); font-size: 0.8rem; min-width: 70px; text-align: right; }\n.legend-line { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }\n.legend-line i { width: 14px; height: 4px; border-radius: 2px; display: inline-block; margin-left: 8px; }\n\n/* ---------- Inhalte Übersicht ---------- */\n.goal { margin-bottom: 12px; }\n.news { display: flex; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--card-border); }\n.news:last-child { border-bottom: 0; }\n.news > i { width: 8px; height: 8px; border-radius: 50%; margin-top: 7px; flex: none; }\n.news p { color: var(--text2); font-size: 0.9rem; margin: 3px 0 0; }\n.cycle { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }\n.cycle-step { background: var(--card-raised); border-radius: 999px; padding: 6px 12px 6px 6px; display: flex; align-items: center; gap: 8px; font-size: 0.9rem; }\n.cycle-step span { width: 24px; height: 24px; border-radius: 50%; background: var(--accent); display: grid; place-items: center; font-size: 0.78rem; font-weight: 700; }\n.cycle-arrow { color: var(--text3); }\n\n.banner { display: flex; gap: 10px; padding: 12px 14px; border-radius: 14px; margin-bottom: 16px; font-size: 0.9rem; line-height: 1.45; }\n.banner.warn { background: rgba(255, 199, 89, 0.1); border: 1px solid rgba(255, 199, 89, 0.3); color: #ffe2a8; }\n.lock { background: rgba(255, 199, 89, 0.1); color: var(--yellow); border-radius: 12px; padding: 10px 12px; margin: 10px 0; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 600; font-size: 0.9rem; }\n.price-big { font-size: 2rem; font-weight: 750; margin-bottom: 8px; }\n.price-big small { font-size: 1rem; font-weight: 500; }\n.calc {\n  background: rgba(184, 173, 255, 0.08); border-radius: 12px; padding: 12px; margin-top: 12px;\n  white-space: pre-line; color: var(--lavender); font-size: 0.88rem; line-height: 1.6;\n}\n.calc b { color: var(--text); }\n.step { display: flex; gap: 12px; padding: 6px 0; }\n.step > span { width: 26px; height: 26px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.8rem; flex: none; }\n.alloc { border-bottom: 1px solid var(--card-border); }\n.alloc .right { display: flex; align-items: center; gap: 6px; }\n.alloc .right b { min-width: 46px; text-align: right; margin-right: 6px; }\n\n/* ---------- Erklärungen (aufklappbar) ---------- */\n.hint { margin-top: 12px; background: rgba(115, 191, 255, 0.07); border-radius: 12px; padding: 10px 12px; }\n.hint summary { cursor: pointer; color: var(--sky); font-size: 0.88rem; font-weight: 600; display: flex; align-items: center; gap: 6px; list-style: none; }\n.hint summary::-webkit-details-marker { display: none; }\n.hint summary .ic { width: 16px; height: 16px; }\n.hint p { color: var(--text2); font-size: 0.88rem; margin: 8px 0 2px; }\n\n/* ---------- Lernen ---------- */\n.lesson-num { width: 30px; height: 30px; border-radius: 50%; background: var(--card-raised); display: grid; place-items: center; font-weight: 700; font-size: 0.85rem; flex: none; }\n.lesson-num.done { background: var(--green); color: #0b1030; }\n.lesson-text { white-space: pre-wrap; font-size: 1.05rem; line-height: 1.6; }\n.option .radio { color: var(--lavender); width: 20px; }\n.option.right-answer { background: rgba(92, 219, 168, 0.12); }\n.option.wrong-answer { background: rgba(255, 199, 89, 0.1); }\n\n/* ---------- Krypto-Labor ---------- */\n.blocks { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin: 10px 0; }\n.block { background: var(--card-raised); border-radius: 14px; padding: 12px; border: 2px solid; }\n.block.ok { border-color: rgba(92, 219, 168, 0.6); }\n.block.bad { border-color: rgba(255, 115, 128, 0.7); }\n.block .input { margin: 8px 0; background: var(--card); }\n.block .mono { font-size: 0.78rem; word-break: break-all; margin-top: 4px; }\n.code {\n  width: 100%; background: #0b0f26; color: var(--lavender); border: 1px solid var(--card-border); border-radius: 12px;\n  padding: 12px; font-size: 0.9rem; line-height: 1.5; resize: vertical; outline: none;\n}\n.code:focus { border-color: var(--purple); }\n.console-label { font-size: 0.75rem; color: var(--text3); margin: 14px 0 4px; text-transform: uppercase; letter-spacing: 0.08em; }\n.console {\n  background: #05081a; border-radius: 12px; padding: 12px; margin: 0; font-size: 0.85rem; line-height: 1.55;\n  white-space: pre-wrap; word-break: break-word; max-height: 340px; overflow: auto; border: 1px solid var(--card-border);\n}\n.c-echo { color: var(--text3); }\n.c-info { color: var(--text); }\n.c-ok { color: var(--green); }\n.c-err { color: var(--red); }\n.hash-out { margin-top: 10px; color: var(--lavender); word-break: break-all; font-size: 0.95rem; }\n\n/* ---------- Immobilien-Labor ---------- */\n.city-card { padding: 12px; }\n.city-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 2px 10px; }\n.city-bar .chip-btn { padding: 5px 11px; }\n.city-canvas { width: 100%; aspect-ratio: 16 / 10; border-radius: 12px; display: block; cursor: grab; touch-action: none; outline: none; }\n.city-canvas.dragging { cursor: grabbing; }\n.city-canvas:focus-visible { box-shadow: 0 0 0 2px var(--blue); }\n.tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }\n.tools { display: flex; flex-direction: column; gap: 3px; }\n.tool {\n  display: flex; align-items: center; gap: 10px; background: none; border: 1px solid transparent; border-radius: 10px;\n  padding: 6px 8px; cursor: pointer; text-align: left;\n}\n.tool:hover { background: rgba(255, 255, 255, 0.04); }\n.tool.on { background: var(--card-raised); border-color: var(--purple); }\n.tool i { width: 16px; height: 16px; border-radius: 4px; flex: none; }\n.tool span { flex: 1; font-size: 0.92rem; }\n.tool small { color: var(--text3); font-size: 0.78rem; }\n.city-grid { display: grid; gap: 3px; margin-top: 8px; max-width: 260px; }\n.cell { aspect-ratio: 1; border: 2px solid transparent; border-radius: 5px; cursor: pointer; color: var(--green); font-size: 0.7rem; padding: 0; }\n.cell.sel { border-color: #fff; }\n\n/* ---------- Strategie-Labor ---------- */\n.matrix { display: grid; grid-template-columns: auto 1fr 1fr; gap: 8px; margin: 14px 0; max-width: 560px; }\n.m-head { font-size: 0.82rem; color: var(--text2); display: flex; flex-direction: column; justify-content: center; padding: 4px 8px; }\n.m-head b { color: var(--text); }\n.m-cell { background: var(--card-raised); border-radius: 12px; padding: 16px; text-align: center; font-size: 1.2rem; display: flex; flex-direction: column; align-items: center; }\n.m-cell.nash { background: var(--purple); box-shadow: 0 6px 18px rgba(140, 94, 245, 0.35); }\n.m-cell small { font-size: 0.72rem; margin-top: 2px; }\n.history { display: flex; flex-wrap: wrap; gap: 3px; margin: 6px 0; align-items: center; }\n.chip { width: 22px; height: 22px; border-radius: 6px; background: var(--card-raised); display: grid; place-items: center; font-size: 0.75rem; }\n.chip.coop { color: var(--green); }\n.sep { width: 8px; }\n\n/* ---------- Assistent ---------- */\n.chat { height: 380px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 4px; margin-bottom: 12px; }\n.bubble { max-width: 75%; padding: 10px 14px; border-radius: 18px; line-height: 1.45; font-size: 0.95rem; }\n.bubble.bot { background: var(--card-raised); align-self: flex-start; border-bottom-left-radius: 6px; }\n.bubble.me { background: var(--blue); align-self: flex-end; border-bottom-right-radius: 6px; }\n.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }\n.chip-btn {\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 7px 12px;\n  cursor: pointer; font-size: 0.85rem; color: var(--text2);\n}\n.chip-btn:hover { color: var(--text); }\n.chip-btn.on { background: rgba(140, 94, 245, 0.25); border-color: var(--purple); color: #fff; }\n\n/* ---------- Dialoge (Sheets) ---------- */\n.sheet-backdrop {\n  position: fixed; inset: 0; z-index: 50; background: rgba(3, 5, 18, 0.6); backdrop-filter: blur(6px);\n  display: grid; place-items: center; padding: 20px; animation: fade 0.18s ease;\n}\n.sheet {\n  background: var(--card); border: 1px solid var(--card-border); border-radius: 22px; padding: 22px;\n  width: min(520px, 100%); max-height: calc(100vh - 40px); overflow-y: auto;\n  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.5); animation: rise 0.22s ease;\n}\n.sheet-text { color: var(--text2); margin-bottom: 8px; }\n.sheet-backdrop.fullscreen { background: linear-gradient(180deg, var(--bg-top), var(--bg-bottom)); backdrop-filter: none; }\n.sheet-backdrop.fullscreen .sheet { background: transparent; border: 0; box-shadow: none; width: min(620px, 100%); }\n.onb { text-align: left; }\n.onb h1 { text-align: center; font-size: 2rem; }\n.onb > .subtitle { text-align: center; margin-bottom: 18px; }\n@keyframes fade { from { opacity: 0; } }\n@keyframes rise { from { transform: translateY(24px); opacity: 0; } }\n\n#toast {\n  position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 30px); opacity: 0; z-index: 60;\n  background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 10px 18px;\n  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4); transition: all 0.25s ease; pointer-events: none; font-weight: 600; max-width: 90vw;\n}\n#toast.show { opacity: 1; transform: translate(-50%, 0); }\n#toast.ok { border-color: rgba(92, 219, 168, 0.5); }\n#toast.warn { border-color: rgba(255, 199, 89, 0.6); color: #ffe2a8; }\n\n/* ---------- Scrollbalken ---------- */\n::-webkit-scrollbar { width: 10px; height: 10px; }\n::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.12); border-radius: 999px; border: 2px solid transparent; background-clip: content-box; }\n::-webkit-scrollbar-track { background: transparent; }\n\n/* ---------- Mittlere Breite ---------- */\n@media (max-width: 1050px) {\n  .grid2, .grid2.wide-left, .grid3, .grid3.wide-mid { grid-template-columns: 1fr; }\n  .opts { grid-template-columns: 1fr; }\n}\n\n/* =====================================================================\n   NEU: Querformat, Laufband, Tabellen, Nachrichten, Anlegerprofil\n   ===================================================================== */\n\n/* ---------- Logo ---------- */\n.mono-logo { font-weight: 800; font-size: 0.95rem; letter-spacing: 0.02em; color: #fff; }\n.brand-icon.big .mono-logo { font-size: 1.6rem; }\n.brand-name { letter-spacing: -0.01em; }\n\n/* ---------- Laufband mit Live-Kursen ---------- */\n#ticker {\n  position: sticky; top: 50px; z-index: 4; height: 34px; overflow: hidden; white-space: nowrap;\n  background: rgba(10, 12, 18, 0.9); border-bottom: 1px solid var(--card-border); font-size: 0.82rem;\n  mask-image: linear-gradient(90deg, transparent, #000 4%, #000 96%, transparent);\n}\n.ticker-track { display: inline-flex; gap: 34px; padding: 8px 0; animation: ticker 70s linear infinite; }\n#ticker:hover .ticker-track { animation-play-state: paused; }\n.tick { font-variant-numeric: tabular-nums; color: var(--text2); }\n.tick b { color: var(--text); margin-right: 4px; }\n@keyframes ticker { to { transform: translateX(-50%); } }\n\n/* ---------- Diagramme: Maus-Info ---------- */\n.chart-wrap { position: relative; }\n.chart .cross { stroke: rgba(255, 255, 255, 0.35); stroke-width: 1; stroke-dasharray: 3 3; }\n.chart .cross-dot { stroke: var(--bg-top); stroke-width: 2; }\n.chart-tip {\n  position: absolute; top: 6px; left: 0; transform: translateX(14px); pointer-events: none; opacity: 0;\n  background: rgba(16, 19, 28, 0.96); border: 1px solid var(--card-border); border-radius: 10px; padding: 8px 10px;\n  font-size: 0.8rem; min-width: 170px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5); transition: opacity 0.1s; z-index: 3;\n}\n.chart-tip.on { opacity: 1; }\n.chart-tip.flip { transform: translateX(calc(-100% - 14px)); }\n.tip-h { color: var(--text3); margin-bottom: 4px; }\n.tip-row { display: grid; grid-template-columns: 10px 1fr auto; gap: 8px; align-items: center; padding: 1px 0; }\n.tip-row i { width: 8px; height: 8px; border-radius: 2px; }\n.tip-row b { font-variant-numeric: tabular-nums; }\n.chart-foot { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; margin-top: 8px; font-size: 0.88rem; }\n.chart-foot .toggle-row { padding: 0; gap: 10px; font-size: 0.85rem; color: var(--text2); }\n.card-head .trailing .segmented button { padding: 4px 10px; font-size: 0.8rem; }\n.price-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }\n\n/* ---------- Depot-Heatmap ---------- */\n.heatmap { display: flex; flex-wrap: wrap; gap: 6px; }\n.hm {\n  border: 0; border-radius: 10px; min-height: 74px; padding: 10px; cursor: pointer; text-align: left;\n  display: flex; flex-direction: column; justify-content: space-between; color: #fff;\n}\n.hm b { font-size: 0.95rem; }\n.hm span { font-variant-numeric: tabular-nums; font-weight: 650; }\n.hm small { opacity: 0.75; font-size: 0.72rem; }\n.hm:hover { filter: brightness(1.15); }\n\n/* ---------- Positions-Tabelle ---------- */\n.table-wrap { overflow-x: auto; margin: 0 -4px; }\n.ptable { width: 100%; border-collapse: collapse; font-size: 0.9rem; font-variant-numeric: tabular-nums; }\n.ptable th { text-align: left; font-weight: 600; color: var(--text3); font-size: 0.78rem; padding: 0 8px 8px; white-space: nowrap; border-bottom: 1px solid var(--card-border); }\n.ptable th.r, .ptable td.r { text-align: right; }\n.th { background: none; border: 0; color: inherit; font: inherit; cursor: pointer; padding: 2px 0; }\n.th.on, .th:hover { color: var(--text); }\n.ptable td { padding: 9px 8px; border-bottom: 1px solid var(--card-border); white-space: nowrap; }\n.ptable td small { display: block; color: var(--text3); font-size: 0.74rem; margin-left: 18px; }\n.ptable tr.click { cursor: pointer; }\n.ptable tr.click:hover td { background: rgba(255, 255, 255, 0.025); }\n.ptable tfoot td { border-bottom: 0; padding-top: 12px; }\n.ptable .spark { width: 90px; height: 26px; vertical-align: middle; }\n.wbar { display: inline-block; width: 46px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.08); margin-right: 8px; vertical-align: middle; overflow: hidden; }\n.wbar > div { height: 100%; background: var(--accent); }\n\n/* ---------- Kennzahlen, Rebalancing, Korrelation, Sparpläne ---------- */\n.metric { padding: 7px 0; border-bottom: 1px solid var(--card-border); }\n.metric:last-child { border-bottom: 0; }\n.metric .row { padding: 0; }\n.rebal { padding: 6px 0; }\n.rebal .row { padding: 0 0 4px; font-size: 0.9rem; }\n.dual { position: relative; height: 8px; background: rgba(255, 255, 255, 0.06); border-radius: 4px; }\n.dual .now { height: 100%; border-radius: 4px; opacity: 0.9; }\n.goalmark { position: absolute; top: -4px; width: 2px; height: 16px; background: #fff; border-radius: 1px; box-shadow: 0 0 6px rgba(255, 255, 255, 0.6); }\n.corr { display: grid; gap: 3px; font-size: 0.75rem; margin-bottom: 8px; }\n.corr-h { color: var(--text3); text-align: center; align-self: end; padding-bottom: 2px; }\n.corr-h.left { text-align: left; align-self: center; }\n.corr-c { border-radius: 6px; text-align: center; padding: 9px 0; font-variant-numeric: tabular-nums; color: #fff; }\n.input.mini { width: 84px; min-width: 0; flex: none; padding: 6px 8px; text-align: right; }\n.plan { border-bottom: 1px solid var(--card-border); }\n.plan .right { display: flex; align-items: center; gap: 6px; }\n\n/* ---------- Nachrichten ---------- */\n.toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; position: sticky; top: 96px; z-index: 3; }\n.toolbar .search { flex: 1; min-width: 200px; width: auto; }\n.toolbar .btn .ic { width: 16px; height: 16px; vertical-align: -3px; }\n.news-status { width: 100%; font-size: 0.82rem; color: var(--text2); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }\n.live-pill { background: rgba(61, 220, 151, 0.15); color: var(--green); border: 1px solid rgba(61, 220, 151, 0.4); border-radius: 999px; padding: 1px 8px; font-size: 0.68rem; font-weight: 800; letter-spacing: 0.06em; }\n.badge-demo { background: rgba(255, 199, 89, 0.12); color: var(--yellow); border-radius: 999px; padding: 1px 8px; font-size: 0.68rem; font-weight: 800; }\n.news-card { background: var(--card); border: 1px solid var(--card-border); border-radius: 14px; padding: 14px 16px; margin-bottom: 10px; }\n.news-card:hover { border-color: rgba(91, 140, 255, 0.35); }\n.news-meta { display: flex; align-items: center; gap: 6px; font-size: 0.8rem; color: var(--text2); flex-wrap: wrap; }\n.news-meta > i { width: 8px; height: 8px; border-radius: 50%; flex: none; }\n.news-title { font-size: 1.08rem; font-weight: 650; margin: 8px 0 4px; line-height: 1.35; }\n.news-title a, .news a { color: var(--text); text-decoration: none; }\n.news-title a:hover, .news a:hover { color: var(--sky); text-decoration: underline; }\n.news-sum { color: var(--text2); font-size: 0.92rem; }\n.news-mean { font-size: 0.88rem; color: var(--text2); background: rgba(184, 173, 255, 0.06); border-radius: 10px; padding: 8px 10px; margin-top: 8px; }\n.affects { font-size: 0.82rem; color: var(--text2); margin-top: 8px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }\n.pill { background: var(--card-raised); border: 1px solid var(--card-border); border-radius: 999px; padding: 2px 9px; font-size: 0.74rem; color: var(--text2); }\n.pill.en { color: var(--sky); }\n.pill.topic { cursor: pointer; font: inherit; font-size: 0.74rem; }\n.pill.topic:hover { color: var(--text); border-color: var(--purple); }\n.mood-bar { display: flex; height: 12px; border-radius: 6px; overflow: hidden; margin: 4px 0 8px; background: rgba(255, 255, 255, 0.06); }\n.mood-bar .g { background: var(--green); } .mood-bar .n { background: var(--gray); opacity: 0.5; } .mood-bar .r { background: var(--red); }\n.topic-row { display: grid; grid-template-columns: 1fr 90px 26px; align-items: center; gap: 8px; width: 100%; background: none; border: 0; padding: 5px 4px; border-radius: 8px; cursor: pointer; font-size: 0.88rem; text-align: left; }\n.topic-row:hover, .topic-row.on { background: rgba(140, 94, 245, 0.14); }\n.topic-row b { text-align: right; font-variant-numeric: tabular-nums; }\n.tbar { height: 6px; border-radius: 3px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }\n.tbar > div { height: 100%; background: var(--accent); }\n\n/* ---------- Anlegerprofil ---------- */\n.quiz { padding: 22px; }\n.quiz-top { display: flex; align-items: center; gap: 8px; }\n.quiz-q { font-size: 1.5rem; line-height: 1.3; margin: 18px 0 14px; }\n.opts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }\n.opt {\n  display: flex; align-items: center; gap: 12px; text-align: left; background: var(--card-raised); border: 1px solid var(--card-border);\n  border-radius: 14px; padding: 14px; cursor: pointer; font-size: 0.98rem; transition: border-color 0.15s, transform 0.08s;\n}\n.opt:hover { border-color: var(--purple); }\n.opt:active { transform: scale(0.98); }\n.opt.on { border-color: var(--purple); background: rgba(140, 94, 245, 0.2); }\n.opt-k { width: 28px; height: 28px; border-radius: 8px; background: rgba(255, 255, 255, 0.07); display: grid; place-items: center; font-weight: 800; flex: none; font-size: 0.85rem; }\n.opt.on .opt-k { background: var(--accent); }\n.intro-psy { display: flex; gap: 20px; align-items: flex-start; }\n.big-emoji { font-size: 4rem; line-height: 1; }\n.radar { width: 100%; max-width: 420px; display: block; margin: 0 auto; }\n.radar-ring { fill: none; stroke: rgba(255, 255, 255, 0.08); }\n.radar-area { fill: rgba(140, 94, 245, 0.35); stroke: var(--purple); stroke-width: 2; }\n.radar-dot { fill: var(--lavender); }\n.radar-label { fill: var(--text2); font-size: 14px; }\n.type-card .card-head h3 { font-size: 1.3rem; }\n.kv { display: flex; flex-direction: column; gap: 2px; padding: 6px 0; border-bottom: 1px solid var(--card-border); }\n.kv span { font-size: 0.8rem; color: var(--text2); }\n.scroll-card { max-height: 440px; overflow-y: auto; }\n.rscale { display: grid; grid-template-columns: 90px 1fr 34px; align-items: center; gap: 10px; margin: 8px 0; font-size: 0.88rem; }\n.rtrack { height: 10px; border-radius: 5px; background: rgba(255, 255, 255, 0.06); overflow: hidden; }\n.rfill { height: 100%; border-radius: 5px; }\n.rscale b { text-align: right; }\n.lambda { display: flex; align-items: center; gap: 14px; margin-bottom: 8px; }\n.lambda-v { font-size: 2.4rem; font-weight: 800; background: var(--accent); -webkit-background-clip: text; background-clip: text; color: transparent; min-width: 70px; }\n.bias { background: rgba(255, 199, 89, 0.05); border: 1px solid rgba(255, 199, 89, 0.18); border-radius: 12px; padding: 10px 12px; margin-bottom: 10px; }\n.bias .btn { margin-top: 4px; }\n.rule { border-bottom: 1px solid var(--card-border); font-size: 0.92rem; }\n\n/* ---------- Hinweis im Hochformat ---------- */\n#rotate-hint { display: none; }\n@media (orientation: portrait) {\n  #rotate-hint {\n    display: flex; align-items: center; gap: 8px; position: fixed; left: 12px; right: 12px; top: 12px; z-index: 70;\n    background: rgba(140, 94, 245, 0.95); color: #fff; border-radius: 12px; padding: 10px 12px; font-size: 0.88rem;\n    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);\n  }\n  #rotate-hint span { font-size: 1.3rem; }\n  #rotate-hint button { margin-left: auto; background: none; border: 0; color: #fff; font-size: 1.1rem; cursor: pointer; }\n}\n\n/* ---------- Querformat: mittlere Breite → schmale Seitenleiste mit Symbolen ---------- */\n@media (max-width: 1360px) and (min-width: 761px) {\n  :root { --sidebar: 76px; }\n  #sidebar { padding: 12px 8px; align-items: center; }\n  .brand { padding: 4px 0 10px; }\n  .brand-text, .side-group, .side-text, .side-footer { display: none; }\n  .side-item { justify-content: center; padding: 9px; width: 52px; }\n  .side-icon .ic { width: 22px; height: 22px; }\n  .tiles.six { grid-template-columns: repeat(3, minmax(0, 1fr)); }\n}\n@media (max-width: 1200px) {\n  .grid3, .grid3.wide-mid { grid-template-columns: 1fr 1fr; }\n  .grid-main { grid-template-columns: 1fr; }\n  .rail { position: static; }\n}\n\n/* ---------- Schmales Fenster: wie iPhone (Reiterleiste unten) ---------- */\n@media (max-width: 760px) {\n  #app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; }\n  #sidebar {\n    position: fixed; inset: 0; z-index: 20; width: 100%; transform: translateX(-100%); padding-bottom: 84px;\n    transition: transform 0.25s ease; border-right: 0;\n  }\n  body.menu-open #sidebar { transform: none; }\n  #screen { padding: 4px 16px 30px; }\n  h1 { font-size: 1.8rem; }\n  .nav-menu { display: inline-flex; }\n  #tabbar {\n    display: grid; grid-template-columns: repeat(5, 1fr); z-index: 25;\n    background: var(--glass); backdrop-filter: blur(18px); border-top: 1px solid var(--card-border);\n    padding: 6px 4px 8px;\n  }\n  #tabbar button { background: none; border: 0; display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 0.68rem; color: var(--text3); cursor: pointer; }\n  #tabbar button .ic { width: 24px; height: 24px; }\n  #tabbar button.on { color: var(--sky); }\n  .list-row .spark, .list-row .chg { display: none; }\n  .tiles, .tiles.six, .tiles.four { grid-template-columns: 1fr 1fr; }\n  .tile-value { font-size: 1.15rem; }\n  #ticker { top: 50px; }\n  .toolbar, .rail { position: static; }\n  .intro-psy { flex-direction: column; }\n}\n";
 // INVESTMIND_CSS_END

@@ -337,7 +337,13 @@ input[type="range"] { width: 100%; accent-color: var(--purple); cursor: pointer;
 .hash-out { margin-top: 10px; color: var(--lavender); word-break: break-all; font-size: 0.95rem; }
 
 /* ---------- Immobilien-Labor ---------- */
-.city-canvas { width: 100%; height: auto; border-radius: 14px; display: block; cursor: pointer; }
+.city-card { padding: 12px; }
+.city-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 2px 10px; }
+.city-bar .chip-btn { padding: 5px 11px; }
+.city-canvas { width: 100%; aspect-ratio: 16 / 10; border-radius: 12px; display: block; cursor: grab; touch-action: none; outline: none; }
+.city-canvas.dragging { cursor: grabbing; }
+.city-canvas:focus-visible { box-shadow: 0 0 0 2px var(--blue); }
+.tiles.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .tools { display: flex; flex-direction: column; gap: 3px; }
 .tool {
   display: flex; align-items: center; gap: 10px; background: none; border: 1px solid transparent; border-radius: 10px;
@@ -613,7 +619,7 @@ input[type="range"] { width: 100%; accent-color: var(--purple); cursor: pointer;
   #tabbar button .ic { width: 24px; height: 24px; }
   #tabbar button.on { color: var(--sky); }
   .list-row .spark, .list-row .chg { display: none; }
-  .tiles, .tiles.six { grid-template-columns: 1fr 1fr; }
+  .tiles, .tiles.six, .tiles.four { grid-template-columns: 1fr 1fr; }
   .tile-value { font-size: 1.15rem; }
   #ticker { top: 50px; }
   .toolbar, .rail { position: static; }
